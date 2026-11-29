@@ -75,6 +75,15 @@ async function getSheetsClient() {
   return google.sheets({ version: 'v4', auth: client });
 }
 
+async function fetchOptionalSheetAsObjects(sheets, spreadsheetId, sheetName) {
+  try { return await fetchSheetAsObjects(sheets,spreadsheetId,sheetName); }
+  catch(error) {
+    const message=String(error?.message||error);
+    if (!/Unable to parse range:/i.test(message)) throw error;
+    console.warn('  Optional legacy tab '+sheetName+' missing; its metrics will be unavailable.');
+    return null;
+  }
+}
 async function fetchSheetAsObjects(sheets, spreadsheetId, sheetName) {
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
@@ -354,19 +363,19 @@ async function main() {
   console.log('Connecting to Google Sheets…');
   const sheets = await getSheetsClient();
 
-  console.log('Fetching MainData, MotherVendors, TC Eng, TC Eng Per City, All Order, BI…');
+  console.log('Fetching MainData, MotherVendors, All Order, BI (legacy TC optional)…');
   const [mainRaw, orderRaw, topcRaw, topcPerCityRaw, allOrderRaw, biRaw] = await Promise.all([
     fetchSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.mainData),
     fetchSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.order),
-    fetchSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.topCritical),
-    fetchSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.topCriticalPerCity),
+    fetchOptionalSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.topCritical),
+    fetchOptionalSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.topCriticalPerCity),
     fetchSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.allOrder),
     fetchSheetAsObjects(sheets, SPREADSHEET_ID, SHEET_NAMES.bi),
   ]);
   console.log(`  MainData: ${mainRaw.length} rows`);
   console.log(`  MotherVendors: ${orderRaw.length} rows`);
-  console.log(`  TC Eng: ${topcRaw.length} rows`);
-  console.log(`  TC Eng Per City: ${topcPerCityRaw.length} rows`);
+  console.log(`  TC Eng: ${topcRaw === null ? 'unavailable' : topcRaw.length+' rows'}`);
+  console.log(`  TC Eng Per City: ${topcPerCityRaw === null ? 'unavailable' : topcPerCityRaw.length+' rows'}`);
   console.log(`  All Order: ${allOrderRaw.length} rows`);
   console.log(`  BI: ${biRaw.length} rows`);
 
@@ -587,7 +596,7 @@ async function main() {
   }
 
   // ---- TopCritical universe ----
-  const topcIds = new Set(topcRaw.map((r) => String(r.VendorID)));
+  const topcIds = new Set((topcRaw || []).map((r) => String(r.VendorID)));
   for (const r of df) r._IsTopCritical = topcIds.has(String(r.VendorID));
 
   // ---- Snapp discount toman ----
@@ -966,8 +975,8 @@ async function main() {
   // Segment field (Highly/Moderate/Low Engaged vs. No Order) — this is the
   // sheet's own classification, so it's used as-is rather than re-derived
   // by joining against MotherVendors. ----
-  const engagedTc = topcRaw.filter((r) => r.Segment && r.Segment !== 'No Order');
-  const topCriticalEngagement = {
+  const engagedTc = (topcRaw||[]).filter((r) => r.Segment && r.Segment !== 'No Order');
+  const topCriticalEngagement = topcRaw === null ? null : {
     denominator: topcRaw.length,
     numerator: engagedTc.length,
     rate: topcRaw.length ? engagedTc.length / topcRaw.length : 0,
@@ -981,8 +990,8 @@ async function main() {
   // Ready-made per-city breakdown from the TC Eng Per City sheet. (Its
   // highly_Share column is (Highly + Moderate) / Active, not Highly / Total,
   // so the dashboard derives its own percentages from these counts instead.)
-  const topCriticalEngagementByCity = {};
-  for (const r of topcPerCityRaw) {
+  const topCriticalEngagementByCity = topcPerCityRaw === null ? null : {};
+  for (const r of topcPerCityRaw || []) {
     if (!r.City) continue;
     topCriticalEngagementByCity[r.City] = {
       total: toNum(r.Total_TC, 0),
@@ -997,8 +1006,8 @@ async function main() {
   // days (DailyM41Orders = VendorM41Orders / 30), not the calendar month, and
   // M41OrderShare is already a percentage. The Segment compares the daily
   // average against the tier's Daily_Threshold (Highly = at/above it).
-  const topCriticalVendorsByCity = {};
-  for (const r of topcRaw) {
+  const topCriticalVendorsByCity = topcRaw === null ? null : {};
+  for (const r of topcRaw || []) {
     if (!r.City) continue;
     (topCriticalVendorsByCity[r.City] = topCriticalVendorsByCity[r.City] || []).push({
       id: r.VendorID,
@@ -1419,7 +1428,7 @@ async function main() {
   console.log(`\nWrote ${OUTPUT_PATH}`);
   console.log(`  Vendors: ${output.meta.totalVendorsFiltered}, Packs: ${output.meta.totalPacksFiltered}, Cities: ${output.meta.cities.length}`);
   console.log(`  SuperTypeIDs: ${superTypeIds.join(', ')}`);
-  console.log(`  Top Critical engagement: ${topCriticalEngagement.numerator}/${topCriticalEngagement.denominator} (${(topCriticalEngagement.rate * 100).toFixed(1)}%)`);
+  console.log(topCriticalEngagement ? `  Top Critical engagement: ${topCriticalEngagement.numerator}/${topCriticalEngagement.denominator} (${(topCriticalEngagement.rate * 100).toFixed(1)}%)` : '  Top Critical engagement: unavailable (legacy source removed)');
 
   // Encrypt the freshly-written JSON into dashboard_data.enc.
   // Only the .enc file should ever be committed/pushed — the plaintext
