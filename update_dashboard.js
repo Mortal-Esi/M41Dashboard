@@ -1341,6 +1341,16 @@ async function main() {
     dedicatedSupply.status = dsSourceStatus;
     dedicatedSupply.sourceError = dsSourceError;
   }
+  // Impression is a rolling yesterday-only snapshot with NO date column.
+  // Associate with the day preceding the refresh in Asia/Tehran as an
+  // explicit assumption. Historical impression is not imputed.
+  const tehranToday=new Intl.DateTimeFormat('en-CA',{
+    timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit',
+  }).format(new Date());
+  const sourceYesterday=new Date(tehranToday+'T00:00:00Z');
+  sourceYesterday.setUTCDate(sourceYesterday.getUTCDate()-1);
+  dedicatedSupply.impressionSnapshotDate=sourceYesterday.toISOString().slice(0,10);
+  dedicatedSupply.impressionDateBasis='assumed_yesterday_from_refresh_in_tehran';
   // Read reported orders/sold from All_Done / ReportOrderDaily, not MainData.PO/PS.
   // Reporting is optional for the rest of the dashboard: on API failure show
   // "unavailable", never silently fall back to a different metric definition.
