@@ -597,7 +597,12 @@ async function main() {
 
   // ---- TopCritical universe ----
   const topcIds = new Set((topcRaw || []).map((r) => String(r.VendorID)));
-  for (const r of df) r._IsTopCritical = topcIds.has(String(r.VendorID));
+  // When the old TC Eng classification tab is removed, preserve the
+  // independently sourced MainData VendorClass flag instead of marking all
+  // vendors as non-critical (which would silently corrupt dependent charts).
+  for (const r of df) r._IsTopCritical = topcRaw === null
+    ? String(r.VendorClass || '').trim() === 'TopCritical'
+    : topcIds.has(String(r.VendorID));
 
   // ---- Snapp discount toman ----
   for (const r of df) r._SnappDiscountToman = toNum(r.price, 0) * (toNum(r.DiscountSFRatio, 0) / 100);
