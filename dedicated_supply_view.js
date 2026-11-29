@@ -135,13 +135,10 @@ function renderDedicatedSupply(){
     dsMetric('Impressions',dsNum(impressions))+
     dsMetric('Conversion',conversion)+
     dsMetric('Estimated waste',dsNum(waste))+
-    dsMetric('Active pack-days',dsNum(countActive))+
     '</div>';
   html+='<div class="stat-row">'+
     dsMetric('Orders MTD',dsNum(mtdOrders))+
     dsMetric('Sold MTD',dsNum(mtdSold))+
-    dsMetric('Packs',dsNum(scopedItems.length))+
-    dsMetric('Daily capacity',dsNum(stock))+
     dsMetric('Average rating',rating.avg===null?'—':rating.avg.toFixed(2))+
     '</div>';
 
@@ -168,13 +165,14 @@ function renderDedicatedSupply(){
   html+='<div class="section-title" style="margin-top:20px">Product × day</div>'+
     '<div class="filter-bar" style="margin-bottom:10px"><input id="dsSearch" class="search-box" value="'+escapeAttr(dsSearchText)+'" placeholder="Search pack, product, vendor…" style="max-width:320px"></div>'+
     '<div class="table-wrap" style="max-height:570px"><table><thead><tr>'+
-    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Conversion</th><th>Waste</th><th>Rating</th>'+
+    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Conversion</th><th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Rating</th>'+
     '</tr></thead><tbody id="dsProductRows">'+
     selectedRows.slice().sort((a,b)=>b.date.localeCompare(a.date)||b.orders-a.orders)
       .map(r=>'<tr data-search="'+escapeAttr((r.date+' '+r.packId+' '+r.title+' '+r.vendorName).toLowerCase())+'">'+
         '<td>'+dsEscape(r.date)+'</td><td>'+dsEscape(r.title)+' <span class="dim">#'+dsEscape(r.packId)+'</span></td>'+
         '<td>'+dsEscape(r.vendorName)+'</td><td>'+dsNum(r.orders)+'</td><td>'+dsNum(r.sold)+'</td>'+
         '<td>'+dsNum(r.impressions)+'</td><td>'+dsEscape(r.conversion)+'</td><td>'+dsNum(r.waste)+'</td>'+
+        '<td>'+dsNum(r.mtdOrders)+'</td><td>'+dsNum(r.mtdSold)+'</td>'+
         '<td>'+(r.rate===null?'—':Number(r.rate).toFixed(2))+'</td></tr>').join('')+
     '</tbody></table></div>';
 
