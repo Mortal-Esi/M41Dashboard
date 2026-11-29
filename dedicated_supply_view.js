@@ -1,7 +1,7 @@
 'use strict';
 
 /* Dedicated Supply panel: no inferred sales or stock from catalog/vendor metrics. */
-let dsCity='all', dsState='all', dsDate='latest';
+let dsCity='all', dsState='all', dsReportDate='latest';
 PANEL_RENDERERS.dedicatedSupply = () => renderDedicatedSupply();
 
 function dsNumber(v) { return v === null || v === undefined ? '—' : fmt(v); }
@@ -55,10 +55,16 @@ function renderDedicatedSupply(){
   const validSource = ds.status==='ok' || ds.status==='empty_ids';
   const sourceKpi = value => validSource ? dsNumber(value) : '—';
   const cities=[...new Set(items.map(r=>r.city).filter(Boolean))].sort();
-  const daily=ds.daily||{status:'missing',rows:[],days:[],latest:null,issues:[]};
-  const selectedDate=dsDate==='latest'||!(daily.days||[]).includes(dsDate)?daily.latest:dsDate;
-  const todayRows=(daily.rows||[]).filter(r=>r.date===selectedDate);
-  const ops=dsDailySummary(todayRows);
+  const report=ds.reportOrderDaily||{status:'missing',dates:[],latest:null,byDate:[],issues:[]};
+  const selectedDate=dsReportDate==='latest'||!(report.dates||[]).includes(dsReportDate)?report.latest:dsReportDate;
+  const reportValid=(report.status==='ok'||report.status==='quality_warning') && !!selectedDate;
+  const todayRows=reportValid?(report.byDate||[]).filter(r=>r.date===selectedDate):[];
+  const reportByPack=new Map(todayRows.map(r=>[String(r.packId)+'|'+String(r.vendorId),r]));
+  const sumComplete=key=>todayRows.length===items.length && todayRows.every(r=>r[key]!==null)
+    ? todayRows.reduce((sum,r)=>sum+r[key],0) : null;
+  const dailyOrders=sumComplete('orders'),dailySold=sumComplete('sold'),dailyWaste=sumComplete('waste');
+  const orderedPackCount=reportValid ? todayRows.filter(r=>r.activeByOrder===true).length : null;
+  const noOrderPackCount=reportValid ? todayRows.filter(r=>r.activeByOrder===false).length : null;
   const cityItems=items.filter(r=>dsCity==='all'||r.city===dsCity);
   const shown=cityItems.filter(r=>{
     const st=dsStatus(r);
@@ -96,41 +102,42 @@ function renderDedicatedSupply(){
     dsStat('Tracked IDs',sourceKpi(s.tracked),'Unique PackIDs in Dedicated')+
     dsStat('Daily prepaid capacity',validSource ? dsNumber(s.dailyStockCapacity) : '—','Sum of DailyStock; not current on-hand inventory','var(--purple)')+
     dsAvailabilityStat(availableCount,items.length,validSource)+
-    dsStat('Pack orders · yesterday',validSource ? dsNumber(s.ordersYesterday) : '—','From MainData.PO; unavailable if incomplete','var(--accent)')+
-    dsStat('Pack sold · yesterday',validSource ? dsNumber(s.soldYesterday) : '—','From MainData.PS; unavailable if incomplete','var(--seg-a)')+
+    dsStat('Daily orders',reportValid ? dsNumber(dailyOrders) : '—','','var(--accent)')+
+    dsStat('Daily sold',reportValid ? dsNumber(dailySold) : '—','','var(--seg-a)')+
+    dsStat('Estimated waste',reportValid ? dsNumber(dailyWaste) : '—','','var(--warn)')+
+    dsStat('Ordered packs',dsNumber(orderedPackCount))+
+    dsStat('No-order packs',dsNumber(noOrderPackCount))+
     dsStat('Observed exposure',validSource ? dsNumber(s.observedExposureCoverage) : '—','Packs with a nonzero 30-minute impression bucket')+
     dsStat('Impressions · yesterday',sourceKpi(s.impressionsYesterday),'Not product sales')+
     dsStat('Vendors',sourceKpi(s.vendors),'Distinct matched Vendor IDs')+
     '</div>';
   if((s.packIdFallbacks||0)>0 || (s.notFound||0)>0 || (s.ambiguous||0)>0 || (ds.duplicates||0)>0)
     html+='<div class="section-note">Data quality: '+fmt(s.packIdFallbacks||0)+' IDs matched via PackID (verify ProductID = PackID), '+fmt(s.notFound||0)+' missing in MainData, '+fmt(s.ambiguous||0)+' ambiguous and '+fmt(ds.duplicates||0)+' duplicate IDs removed. Missing in MainData does not mean the product does not exist.</div>';
-  html+='<div class="section-title">Daily procurement &amp; sell-through</div>';
-  if(!validSource){
-    html+='<div class="section-note">Daily metrics are unavailable until the source Sheet can be read and a new encrypted snapshot is published.</div>';
-  } else if(daily.status==='missing'){
-    html+='<div class="detail-panel"><div class="dname">Daily operational data not connected</div><div class="section-note" style="margin:0">Add an optional <code>DedicatedSupplyDaily</code> tab to the same Sheet. One row per Date × ProductID × VendorID with Date, ProductID, VendorID, PurchasedQty and SoldQty. Add OpeningStockQty, WasteQty, ReturnedQty, ClosingStockQty, UnitCostToman, NetSalesToman for stock reconciliation and estimated contribution. MainData.PS already supplies Sold Yesterday; this optional ledger is for procurement, reconciled inventory, historical sales and finance. Missing additional metrics are unavailable, not zero.</div></div>';
-  } else if(!daily.latest){
-    html+='<div class="section-note">Daily ledger exists, but contains no valid date/product rows.</div>';
+  html+='<div class="section-title">Daily orders, sold &amp; estimated waste</div>';
+  if(!reportValid){
+    html+='<div class="section-note">ReportOrderDaily is unavailable in this snapshot. Refresh after ensuring the All_Done tab is accessible.'+
+      (report.sourceError ? ' Error: '+escapeHtml(report.sourceError) : '')+'</div>';
   } else {
-    if(daily.status==='quality_warning') html+='<div class="section-note" style="color:var(--warn)">Partial / invalid daily feed: metrics below cover accepted rows only, not necessarily the complete day. Resolve quality warnings before relying on totals.</div>';
-    html+='<div class="filter-bar">'+dsSelect('dsDate','Daily snapshot',(daily.days||[]).slice().reverse().map(d=>[d,d]),selectedDate)+'</div>';
-    html+='<div class="stat-row">'+
-      dsStat('Purchased qty',dsNumber(ops.purchased),'Latest selected day')+
-      dsStat('Ledger sold qty',dsNumber(ops.sold),'Optional ledger data, distinct from MainData.PS')+
-      dsStat('Sell-through',ops.sellThrough===null?'—':pct1(ops.sellThrough),'Sold / (opening stock + purchased)')+
-      dsStat('Closing stock',dsNumber(ops.closing),'Reported; reconciled where inputs permit')+
-      dsStat('Waste qty',dsNumber(ops.waste),'Reported write-off')+
-      dsStat('Net sales',dsMoney(ops.netSales),'Only when all rows report value')+
-      dsStat('Est. contribution',dsMoney(ops.contribution),'Net sales − sold × unit cost; before other costs')+
-      '</div>';
-    const dailyGraph=(daily.days||[]).slice(-14).map(date=>({date,...dsDailySummary(daily.rows.filter(r=>r.date===date))}));
-    const maxBar=Math.max(1,...dailyGraph.map(r=>Math.max(r.purchased,r.sold)));
-    html+='<div class="chart-box" style="margin-bottom:18px"><h3>Daily units — reported, not inferred</h3>'+
-      '<div style="display:grid;gap:10px">'+dailyGraph.map(r=>'<div style="display:grid;grid-template-columns:90px 1fr 95px;gap:10px;align-items:center;font-size:12px"><span class="dim">'+escapeHtml(r.date)+'</span><div style="display:grid;gap:3px"><div style="height:8px;width:'+((r.purchased/maxBar)*100).toFixed(2)+'%;background:var(--accent);border-radius:3px"></div><div style="height:8px;width:'+((r.sold/maxBar)*100).toFixed(2)+'%;background:var(--seg-a);border-radius:3px"></div></div><span>'+fmt(r.purchased)+' / '+fmt(r.sold)+'</span></div>').join('')+'</div><div class="section-note" style="margin:12px 0 0">Orange = purchased · Green = sold. Values show purchased / sold.</div></div>';
-    html+='<div class="table-wrap" style="max-height:320px"><table><thead><tr><th>Product ID</th><th>Vendor ID</th><th>Purchased</th><th>Sold</th><th>Available</th><th>Closing</th><th>Waste</th><th>Returned</th><th>Net sales (T)</th><th>Est. contribution (T)</th></tr></thead><tbody>'+
-      todayRows.map(r=>'<tr><td>'+escapeHtml(r.productId)+'</td><td>'+escapeHtml(r.vendorId||'—')+'</td><td>'+dsNumber(r.purchased)+'</td><td>'+dsNumber(r.sold)+'</td><td>'+dsNumber(r.available)+'</td><td>'+dsNumber(r.closing)+'</td><td>'+dsNumber(r.waste)+'</td><td>'+dsNumber(r.returned)+'</td><td>'+dsMoney(r.netSales)+'</td><td>'+dsMoney(r.estimatedContribution)+'</td></tr>').join('')+'</tbody></table></div>';
+    html+='<div class="filter-bar">'+dsSelect('dsReportDate','Order date',
+      report.dates.slice().reverse().map(d=>[d,d]),selectedDate)+'</div>';
+    html+='<div class="section-note">Estimated waste = 0 when daily orders are 0; otherwise max(0, DailyStock − daily sold). This is unused daily prepaid capacity, not audited physical spoilage. Missing pack rows in a reported date are treated as zero orders per the configured business rule.</div>';
+    if(report.status==='quality_warning'||(report.issues||[]).length){
+      html+='<div class="section-note" style="color:var(--warn)">Data quality: '+
+        escapeHtml((report.issues||[]).slice(0,3).join(' | '))+'</div>';
+    }
+    const history=report.dates.slice(-14).map(date=>{
+      const rows=report.byDate.filter(r=>r.date===date);
+      const total=key=>rows.length===items.length&&rows.every(r=>r[key]!==null)
+        ? rows.reduce((a,r)=>a+r[key],0):null;
+      return {date,orders:total('orders'),sold:total('sold'),waste:total('waste')};
+    });
+    const maxUnits=Math.max(1,...history.flatMap(r=>[r.orders||0,r.sold||0,r.waste||0]));
+    html+='<div class="chart-box" style="margin-bottom:18px"><h3>Daily orders / sold / estimated waste</h3>'+
+      '<div style="display:grid;gap:10px">'+history.map(r=>'<div style="display:grid;grid-template-columns:90px 1fr 145px;gap:10px;align-items:center;font-size:12px"><span class="dim">'+escapeHtml(r.date)+'</span><div style="display:grid;gap:3px">'+
+      [['orders','var(--accent)'],['sold','var(--seg-a)'],['waste','var(--warn)']].map(([key,color])=>'<div style="height:6px;width:'+(((r[key]||0)/maxUnits)*100).toFixed(2)+'%;background:'+color+';border-radius:3px"></div>').join('')+
+      '</div><span>'+dsNumber(r.orders)+' / '+dsNumber(r.sold)+' / '+dsNumber(r.waste)+'</span></div>').join('')+
+      '</div><div class="section-note" style="margin:12px 0 0">Orange = Orders · Green = Sold · Yellow = Estimated Waste</div></div>';
   }
-  if(daily.issues&&daily.issues.length) html+='<div class="section-note" style="color:var(--warn);margin-top:12px">Daily ledger quality warnings ('+fmt(daily.issues.length)+' shown): '+escapeHtml(daily.issues.slice(0,5).join(' | '))+'</div>';
   html+='<div class="section-title">Coverage by city</div>';
   if(!byCitySorted.length) html+='<div class="section-note">No catalog matches yet.</div>';
   else html+='<div class="chart-box" style="margin-bottom:16px"><div style="display:grid;gap:12px">'+byCitySorted.map(c=>
@@ -142,9 +149,9 @@ function renderDedicatedSupply(){
     '<div class="filter-bar">'+dsSelect('dsCity','City',[['all','All cities'],...cities.map(c=>[c,c])],dsCity)+
     dsSelect('dsState','Status',[['all','All statuses'],['attention','Needs attention'],['seen','Seen yesterday'],['not_found','Missing in MainData'],['ambiguous','Ambiguous ID']],dsState)+
     '<input id="dsSearch" placeholder="Search Product ID, vendor or title…" style="min-width:180px;flex:1;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:9px"></div>'+
-    '<div class="section-note">'+fmt(shown.length)+' of '+fmt(items.length)+' tracked PackIDs. Orders Y = pack-level MainData.PO (yesterday). Sold Y = pack-level MainData.PS. Observed From/To runs from the first impression bucket to the end of the last impression bucket. This is not proof of continuous availability: quiet periods and gaps remain unknown.</div>';
-  html+='<div class="table-wrap" style="max-height:550px;margin-bottom:20px"><table><thead><tr><th>Product ID</th><th>Product</th><th>Vendor / ID</th><th>City</th><th>Marketing Area</th><th>Status</th><th>DailyStock</th><th>Orders Y (PO)</th><th>Sold Y (PS)</th><th>Observed From</th><th>Observed To</th><th>Observed 30m Buckets</th><th>Price (T)</th><th>SF Discount (T)</th><th>Impressions Y</th><th>Match key</th></tr></thead><tbody id="dsProductsBody">'+
-    shown.map(r=>{const [status,kind]=dsStatus(r);return '<tr data-ds-search="'+escapeAttr([r.productId,r.title||'',r.vendorName||'',r.vendorId||'',r.city||''].join(' ').toLowerCase())+'"><td style="font-family:var(--mono)">'+escapeHtml(r.productId)+'</td><td>'+escapeHtml(r.title||'—')+'</td><td>'+escapeHtml((r.vendorName||'—')+(r.vendorId?' · '+r.vendorId:''))+'</td><td>'+escapeHtml(r.city||'—')+'</td><td>'+escapeHtml(r.area||'—')+'</td><td style="'+dsStatusStyle(kind)+'">'+escapeHtml(status)+'</td><td>'+dsNumber(r.dailyStock)+'</td><td>'+dsNumber(r.ordersYesterday)+'</td><td>'+dsNumber(r.soldYesterday)+'</td><td>'+escapeHtml(r.observedExposure ? r.observedExposure.firstSeenBucket : '—')+'</td><td>'+escapeHtml(r.observedExposure ? (r.observedExposure.lastBucketEnd||r.observedExposure.lastSeenBucket) : '—')+'</td><td>'+dsNumber(r.observedExposure ? r.observedExposure.observedBuckets : null)+'</td><td>'+dsMoney(r.price)+'</td><td>'+dsMoney(r.snappDiscountToman)+'</td><td>'+dsNumber(r.impressionsYesterday)+'</td><td>'+escapeHtml(r.matchedBy||'—')+'</td></tr>';}).join('')+
+    '<div class="section-note">'+fmt(shown.length)+' of '+fmt(items.length)+' tracked PackIDs. Daily Orders and Sold = All_Done / ReportOrderDaily for the selected date. Observed From/To runs from the first impression bucket to the end of the last impression bucket. This is not proof of continuous availability: quiet periods and gaps remain unknown.</div>';
+  html+='<div class="table-wrap" style="max-height:550px;margin-bottom:20px"><table><thead><tr><th>Product ID</th><th>Product</th><th>Vendor / ID</th><th>City</th><th>Marketing Area</th><th>Status</th><th>DailyStock</th><th>Daily Orders</th><th>Daily Sold</th><th>Estimated Waste</th><th>Order Activity</th><th>Observed From</th><th>Observed To</th><th>Observed 30m Buckets</th><th>Price (T)</th><th>SF Discount (T)</th><th>Impressions Y</th><th>Match key</th></tr></thead><tbody id="dsProductsBody">'+
+    shown.map(r=>{const [status,kind]=dsStatus(r);return '<tr data-ds-search="'+escapeAttr([r.productId,r.title||'',r.vendorName||'',r.vendorId||'',r.city||''].join(' ').toLowerCase())+'"><td style="font-family:var(--mono)">'+escapeHtml(r.productId)+'</td><td>'+escapeHtml(r.title||'—')+'</td><td>'+escapeHtml((r.vendorName||'—')+(r.vendorId?' · '+r.vendorId:''))+'</td><td>'+escapeHtml(r.city||'—')+'</td><td>'+escapeHtml(r.area||'—')+'</td><td style="'+dsStatusStyle(kind)+'">'+escapeHtml(status)+'</td><td>'+dsNumber(r.dailyStock)+'</td><td>'+dsNumber(reportByPack.get(String(r.productId)+'|'+String(r.vendorId))?.orders)+'</td><td>'+dsNumber(reportByPack.get(String(r.productId)+'|'+String(r.vendorId))?.sold)+'</td><td>'+dsNumber(reportByPack.get(String(r.productId)+'|'+String(r.vendorId))?.waste)+'</td><td>'+escapeHtml(reportByPack.has(String(r.productId)+'|'+String(r.vendorId)) ? (reportByPack.get(String(r.productId)+'|'+String(r.vendorId)).activeByOrder?'Ordered':'No order') : '—')+'</td><td>'+escapeHtml(r.observedExposure ? r.observedExposure.firstSeenBucket : '—')+'</td><td>'+escapeHtml(r.observedExposure ? (r.observedExposure.lastBucketEnd||r.observedExposure.lastSeenBucket) : '—')+'</td><td>'+dsNumber(r.observedExposure ? r.observedExposure.observedBuckets : null)+'</td><td>'+dsMoney(r.price)+'</td><td>'+dsMoney(r.snappDiscountToman)+'</td><td>'+dsNumber(r.impressionsYesterday)+'</td><td>'+escapeHtml(r.matchedBy||'—')+'</td></tr>';}).join('')+
     '</tbody></table></div>';
   html+='<div class="section-title">Matched vendors — context only</div><div class="section-note">The M41 order counts below cover ALL products of each vendor, not just the Dedicated Supply items; do not sum them as Dedicated Supply sales.</div>'+
     '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Vendor / ID</th><th>City</th><th>Area</th><th>Tracked products</th><th>Active</th><th>DS product impressions Y</th><th>All-product M41 orders Y</th><th>All-product M41 orders MTD</th></tr></thead><tbody>'+
@@ -155,7 +162,7 @@ document.getElementById('root').addEventListener('change',event=>{
   if(currentPanel!=='dedicatedSupply')return;
   if(event.target.id==='dsCity'){ dsCity=event.target.value; render(); }
   if(event.target.id==='dsState'){ dsState=event.target.value; render(); }
-  if(event.target.id==='dsDate'){ dsDate=event.target.value; render(); }
+  if(event.target.id==='dsReportDate'){ dsReportDate=event.target.value; render(); }
 });
 document.getElementById('root').addEventListener('input',event=>{
   if(currentPanel!=='dedicatedSupply'||event.target.id!=='dsSearch')return;
