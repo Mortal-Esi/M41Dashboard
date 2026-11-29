@@ -1,171 +1,211 @@
 'use strict';
+// Dedicated Supply — compact decision-oriented report.
+// Daily source: ReportOrderDaily. MTD: MainData.NewMonthPO/NewMonthPS.
+// Impression is one *assumed-yesterday* snapshot; never impute history.
+let dsReportDate='latest';
+let dsVendorFilter='all';
+let dsSearchText='';
+PANEL_RENDERERS.dedicatedSupply=()=>renderDedicatedSupply();
 
-/* Dedicated Supply panel: no inferred sales or stock from catalog/vendor metrics. */
-let dsCity='all', dsState='all', dsReportDate='latest';
-PANEL_RENDERERS.dedicatedSupply = () => renderDedicatedSupply();
-
-function dsNumber(v) { return v === null || v === undefined ? '—' : fmt(v); }
-function dsMoney(v) { return v === null || v === undefined ? '—' : toman(Math.round(v)); }
-function dsStatus(item) {
-  if(item.matchStatus==='not_found') return ['Missing in MainData','warn'];
-  if(item.matchStatus==='ambiguous') return ['Ambiguous ID','warn'];
-  if(!item.active) return ['Inactive','warn'];
-  if(!item.impressionsYesterday) return ['No impressions','warn'];
-  return ['Seen yesterday','ok'];
+function dsNum(v) { return v===null||v===undefined||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString('en-US'); }
+function dsPct(n,d) { return n===null||d===null||!Number.isFinite(n)||!Number.isFinite(d)||d<=0 ? '—' : (n/d*100).toFixed(1)+'%'; }
+function dsEscape(v) { return escapeHtml(v===null||v===undefined?'—':String(v)); }
+function dsSumComplete(rows,key,expected) {
+  return rows.length===expected && rows.every(r=>r[key]!==null&&r[key]!==undefined)
+    ? rows.reduce((sum,r)=>sum+r[key],0):null;
 }
-function dsStatusStyle(status) {
-  return status==='ok' ? 'color:var(--seg-a)' : 'color:var(--warn)';
+function dsMetric(label,value,sub='') {
+  return '<div class="stat-card" style="min-width:135px"><div class="label">'+dsEscape(label)+'</div>'+
+    '<div class="value small">'+value+'</div>'+(sub?'<div class="sub">'+dsEscape(sub)+'</div>':'')+'</div>';
 }
-function dsStat(title,value,detail='',color='') {
-  return '<div class="stat-card"><div class="label">'+escapeHtml(title)+'</div><div class="value small"'+(color?' style="color:'+color+'"':'')+'>'+value+'</div></div>';
+function dsCombo(id,label,options,value) {
+  return '<label class="flabel" for="'+id+'">'+dsEscape(label)+'</label>'+
+  '<select id="'+id+'" style="background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:8px">'+
+  options.map(([key,txt])=>'<option value="'+escapeAttr(key)+'"'+(key===value?' selected':'')+'>'+dsEscape(txt)+'</option>').join('')+'</select>';
 }
-function dsAvailabilityStat(available,total,validSource) {
-  const complete=validSource && total>0;
-  const percent=complete ? (available / total * 100).toFixed(1).replace(/\.0$/,'')+'%' : '—';
-  return '<div class="stat-card"><div class="label">Availability</div><div class="value small" style="color:var(--seg-a)">'+percent+'</div>'+
-    (complete?'<div class="sub">'+fmt(available)+' / '+fmt(total)+'</div>':'')+'</div>';
+function dsBucket(rate) {
+  if (rate===null||rate===undefined||!Number.isFinite(Number(rate)))return 'No rating';
+  const n=Number(rate);
+  if(n<0||n>10)return 'No rating';
+  if(n<2)return '0–2';
+  if(n<4)return '2–4';
+  if(n<6)return '4–6';
+  if(n<8)return '6–8';
+  return '8–10';
 }
-function dsSelect(id,label,values,current) {
-  return '<label class="flabel" for="'+id+'">'+escapeHtml(label)+'</label><select id="'+id+'" style="background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:8px">'+
-    values.map(([v,l])=>'<option value="'+escapeAttr(v)+'"'+(current===v?' selected':'')+'>'+escapeHtml(l)+'</option>').join('')+'</select>';
+function dsRateBreakdown(items) {
+  const keys=['0–2','2–4','4–6','6–8','8–10','No rating'];
+  const counts=Object.fromEntries(keys.map(key=>[key,0]));
+  const rated=[];
+  items.forEach(item=>{
+    const k=dsBucket(item.rate);
+    counts[k]++;
+    if(k!=='No rating')rated.push(Number(item.rate));
+  });
+  return {counts,rated,avg:rated.length?rated.reduce((a,b)=>a+b,0)/rated.length:null,denom:items.length};
 }
-function dsDailySummary(rows) {
-  const all = predicate => rows.length>0 && rows.every(predicate);
-  const sum = key => rows.reduce((acc,r)=>acc+(r[key]||0),0);
-  const purchased=sum('purchased'), sold=sum('sold');
-  const available=all(r=>r.available!==null) ? sum('available') : null;
-  return {
-    purchased, sold,
-    available,
-    sellThrough:available!==null && available>0 ? sold/available*100 : null,
-    closing:all(r=>r.closing!==null) ? sum('closing') : null,
-    waste:all(r=>r.waste!==null) ? sum('waste') : null,
-    returned:all(r=>r.returned!==null) ? sum('returned') : null,
-    netSales:all(r=>r.netSales!==null) ? sum('netSales') : null,
-    contribution:all(r=>r.estimatedContribution!==null) ? sum('estimatedContribution') : null,
-  };
+function dsGroups(rows,itemsByKey) {
+  const groups=new Map();
+  for(const row of rows){
+    const item=itemsByKey.get(row.packId+'|'+row.vendorId);
+    const vid=row.vendorId;
+    if(!groups.has(vid))groups.set(vid,{
+      vendorId:vid,vendorName:item?.vendorName||'—',
+      packs:new Set(), orders:0,sold:0,waste:0,unknownWaste:false,
+      impressions:0,impressionKnown:true,mtdOrders:0,mtdSold:0,
+      mtdOrdersKnown:true,mtdSoldKnown:true,
+    });
+    const g=groups.get(vid);
+    g.packs.add(row.packId);
+    if(row.orders!==null)g.orders+=row.orders;
+    if(row.sold!==null)g.sold+=row.sold;
+    if(row.waste===null)g.unknownWaste=true;else g.waste+=row.waste;
+    if(row.impressions===null)g.impressionKnown=false;else g.impressions+=row.impressions;
+  }
+  return [...groups.values()].sort((a,b)=>b.orders-a.orders);
 }
 function renderDedicatedSupply(){
   const ds=DATA.dedicatedSupply;
-  if(!ds) return '<div class="empty-state">Dedicated Supply was added to the dashboard code, but the encrypted data snapshot is older. Run the local dashboard refresh to populate this tab.</div>';
-  const sourceIssue=ds.status==='not_configured'?'Set DEDICATED_SUPPLY_SPREADSHEET_ID in config.local.js and share the Sheet with the dashboard service account.':
-    ds.status==='source_error'?(/quota|read requests per minute/i.test(ds.sourceError||'')?'Google Sheets API read quota was exceeded during refresh. Retry the refresh; if recurring, reduce simultaneous Google Sheets requests.':'The Dedicated sheet could not be read during refresh. Check access and tab structure.'):
-    ds.status==='empty_ids'?'The first tab has no readable Product IDs.':'';
-  const items=ds.items||[], s=ds.summary||{};
-  const validSource = ds.status==='ok' || ds.status==='empty_ids';
-  const sourceKpi = value => validSource ? dsNumber(value) : '—';
-  const cities=[...new Set(items.map(r=>r.city).filter(Boolean))].sort();
-  const report=ds.reportOrderDaily||{status:'missing',dates:[],latest:null,byDate:[],issues:[]};
-  const selectedDate=dsReportDate==='latest'||!(report.dates||[]).includes(dsReportDate)?report.latest:dsReportDate;
-  const reportValid=(report.status==='ok'||report.status==='quality_warning') && !!selectedDate;
-  const todayRows=reportValid?(report.byDate||[]).filter(r=>r.date===selectedDate):[];
-  const reportByPack=new Map(todayRows.map(r=>[String(r.packId)+'|'+String(r.vendorId),r]));
-  const sumComplete=key=>todayRows.length===items.length && todayRows.every(r=>r[key]!==null)
-    ? todayRows.reduce((sum,r)=>sum+r[key],0) : null;
-  const dailyOrders=sumComplete('orders'),dailySold=sumComplete('sold'),dailyWaste=sumComplete('waste');
-  const orderedPackCount=reportValid ? todayRows.filter(r=>r.activeByOrder===true).length : null;
-  const noOrderPackCount=reportValid ? todayRows.filter(r=>r.activeByOrder===false).length : null;
-  const cityItems=items.filter(r=>dsCity==='all'||r.city===dsCity);
-  const shown=cityItems.filter(r=>{
-    const st=dsStatus(r);
-    return dsState==='all'||(dsState==='attention' ? st[1]==='warn' : dsState==='seen' ? st[1]==='ok' : r.matchStatus===dsState);
+  if(!ds)return '<div class="empty-state">Refresh the encrypted dashboard data to activate Dedicated Supply.</div>';
+  if(ds.status!=='ok')return '<div class="empty-state">Dedicated source unavailable: '+dsEscape(ds.sourceError||ds.status)+'.</div>';
+  const report=ds.reportOrderDaily;
+  if(!report||!(report.dates||[]).length)return '<div class="empty-state">ReportOrderDaily is not available in this encrypted snapshot.'+
+    (report?.sourceError?' '+dsEscape(report.sourceError):'')+'</div>';
+
+  const items=ds.items||[];
+  const itemByKey=new Map(items.map(x=>[String(x.productId)+'|'+String(x.vendorId),x]));
+  const vendors=[...new Map(items.filter(x=>x.vendorId).map(x=>[String(x.vendorId),x.vendorName||x.vendorId])).entries()]
+    .sort((a,b)=>a[1].localeCompare(b[1]));
+  const latest=report.latest||report.dates[report.dates.length-1];
+  const date=dsReportDate==='latest'?'latest':dsReportDate;
+  const selectedDate=date==='latest'?latest:date;
+  const dateOptions=[['latest','Latest · '+latest],['all','All reported days'],...report.dates.slice().reverse().map(d=>[d,d])];
+  const scopedItems=items.filter(item=>dsVendorFilter==='all'||String(item.vendorId)===dsVendorFilter);
+  const scopedKeys=new Set(scopedItems.map(item=>item.productId+'|'+item.vendorId));
+  const scopedRows=(report.byDate||[]).filter(row=>(date==='all'||row.date===selectedDate)&&scopedKeys.has(row.packId+'|'+row.vendorId));
+  const todayRows=(report.byDate||[]).filter(row=>row.date===latest&&scopedKeys.has(row.packId+'|'+row.vendorId));
+  const expected=scopedItems.length*(date==='all'?report.dates.length:1);
+  const sum=key=>dsSumComplete(scopedRows,key,expected);
+  const orders=sum('orders'),sold=sum('sold'),waste=sum('waste');
+  const mtdOrders=scopedItems.length&&scopedItems.every(x=>x.mtdOrders!==null&&x.mtdOrders!==undefined)
+    ?scopedItems.reduce((a,x)=>a+x.mtdOrders,0):null;
+  const mtdSold=scopedItems.length&&scopedItems.every(x=>x.mtdSold!==null&&x.mtdSold!==undefined)
+    ?scopedItems.reduce((a,x)=>a+x.mtdSold,0):null;
+  // A single undated rolling snapshot, attributed provisionally to yesterday.
+  const impressionDate=ds.impressionSnapshotDate||null;
+  const singleDate=date!=='all'?selectedDate:null;
+  const impressionAligned=!!singleDate&&singleDate===impressionDate;
+  const impressions=impressionAligned&&scopedItems.length&&scopedItems.every(x=>x.impressionsYesterday!==null)
+    ?scopedItems.reduce((a,x)=>a+x.impressionsYesterday,0):null;
+  const conversion=impressions!==null&&orders!==null?dsPct(orders,impressions):'—';
+  const stock=scopedItems.length&&scopedItems.every(x=>x.dailyStock!==null)
+    ?scopedItems.reduce((a,x)=>a+x.dailyStock,0):null;
+  const rating=dsRateBreakdown(scopedItems);
+  const countActive=scopedRows.filter(x=>x.orders>0).length;
+  // All summary and vendor/product values should use the SAME date filter.
+  const selectedRows=scopedRows.map(r=>{
+    const item=itemByKey.get(r.packId+'|'+r.vendorId);
+    const imp=(impressionDate&&r.date===impressionDate&&item?.impressionsYesterday!==null)
+      ? item.impressionsYesterday : null;
+    return {...r,
+      vendorName:item?.vendorName||'—',title:item?.title||'—',rate:item?.rate??null,
+      impressions:imp,conversion:imp!==null?dsPct(r.orders,imp):'—',
+      mtdOrders:item?.mtdOrders??null,mtdSold:item?.mtdSold??null,
+    };
   });
-  const mapped=items.filter(r=>r.matchStatus==='matched');
-  const availableCount=items.filter(r=>r.matchStatus==='matched' && r.active && (r.impressionsYesterday||0)>0).length;
-  const vendorMap=new Map();
-  for(const r of mapped){
-    if(!vendorMap.has(r.vendorId)) vendorMap.set(r.vendorId,{
-      id:r.vendorId,name:r.vendorName,city:r.city,area:r.area,
-      productCount:0,active:0,impressions:0,ordersYesterday:r.vendorM41OrdersYesterday,ordersMtd:r.vendorM41OrdersMtd
-    });
-    const v=vendorMap.get(r.vendorId);
-    v.productCount++;
-    v.active+=r.active?1:0;
-    v.impressions+=r.impressionsYesterday||0;
+  const groups=dsGroups(selectedRows,itemByKey);
+  for(const g of groups){
+    const vendorItems=scopedItems.filter(x=>String(x.vendorId)===String(g.vendorId));
+    g.mtdOrders=vendorItems.length&&vendorItems.every(x=>x.mtdOrders!==null)
+      ?vendorItems.reduce((a,x)=>a+x.mtdOrders,0):null;
+    g.mtdSold=vendorItems.length&&vendorItems.every(x=>x.mtdSold!==null)
+      ?vendorItems.reduce((a,x)=>a+x.mtdSold,0):null;
+    g.avgRate=dsRateBreakdown(vendorItems).avg;
   }
-  const vendors=[...vendorMap.values()].sort((a,b)=>b.productCount-a.productCount);
-  const byCity=new Map();
-  for(const r of mapped){
-    if(!byCity.has(r.city)) byCity.set(r.city,{name:r.city,count:0,active:0,seen:0,impressions:0,vendors:new Set()});
-    const c=byCity.get(r.city);
-    c.count++;c.active+=r.active?1:0;
-    c.seen+=(r.impressionsYesterday||0)>0?1:0;
-    c.impressions+=r.impressionsYesterday||0;c.vendors.add(r.vendorId);
-  }
-  const byCitySorted=[...byCity.values()].sort((a,b)=>b.count-a.count);
-  const maxCity=Math.max(1,...byCitySorted.map(v=>v.count));
-  let html='<div class="section-title" style="margin-top:0">Dedicated Supply — Prepaid Inventory</div>'+
-    '<div class="section-note">Only the Dedicated tab is used (Force excluded). PackID and DailyStock are read directly from that tab. DailyStock is contracted daily capacity, not observed on-hand stock or confirmed sales. Catalog and impressions come from MainData / Impression; purchases and margins require operational data.</div>';
-  if(sourceIssue) html+='<div class="detail-panel" style="border-color:var(--warn)"><b style="color:var(--warn)">Source setup required</b><div class="section-note" style="margin:8px 0 0">'+escapeHtml(sourceIssue)+'</div></div>';
-  if(ds.status==='source_error'&&ds.sourceError) html+='<div class="section-note">Read error: '+escapeHtml(ds.sourceError)+'</div>';
-  html+='<div class="stat-row">'+
-    dsStat('Tracked IDs',sourceKpi(s.tracked),'Unique PackIDs in Dedicated')+
-    dsStat('Daily prepaid capacity',validSource ? dsNumber(s.dailyStockCapacity) : '—','Sum of DailyStock; not current on-hand inventory','var(--purple)')+
-    dsAvailabilityStat(availableCount,items.length,validSource)+
-    dsStat('Daily orders',reportValid ? dsNumber(dailyOrders) : '—','','var(--accent)')+
-    dsStat('Daily sold',reportValid ? dsNumber(dailySold) : '—','','var(--seg-a)')+
-    dsStat('Estimated waste',reportValid ? dsNumber(dailyWaste) : '—','','var(--warn)')+
-    dsStat('Ordered packs',dsNumber(orderedPackCount))+
-    dsStat('No-order packs',dsNumber(noOrderPackCount))+
-    dsStat('Observed exposure',validSource ? dsNumber(s.observedExposureCoverage) : '—','Packs with a nonzero 30-minute impression bucket')+
-    dsStat('Impressions · yesterday',sourceKpi(s.impressionsYesterday),'Not product sales')+
-    dsStat('Vendors',sourceKpi(s.vendors),'Distinct matched Vendor IDs')+
+  const rawQuality=(report.issues||[]);
+  let html='<div class="section-title" style="margin:0 0 14px">Dedicated Supply</div>'+
+    '<div class="filter-bar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'+
+      dsCombo('dsReportDate','Period',dateOptions,date)+
+      dsCombo('dsVendorFilter','Vendor',[['all','All vendors'],...vendors],dsVendorFilter)+
     '</div>';
-  if((s.packIdFallbacks||0)>0 || (s.notFound||0)>0 || (s.ambiguous||0)>0 || (ds.duplicates||0)>0)
-    html+='<div class="section-note">Data quality: '+fmt(s.packIdFallbacks||0)+' IDs matched via PackID (verify ProductID = PackID), '+fmt(s.notFound||0)+' missing in MainData, '+fmt(s.ambiguous||0)+' ambiguous and '+fmt(ds.duplicates||0)+' duplicate IDs removed. Missing in MainData does not mean the product does not exist.</div>';
-  html+='<div class="section-title">Daily orders, sold &amp; estimated waste</div>';
-  if(!reportValid){
-    html+='<div class="section-note">ReportOrderDaily is unavailable in this snapshot. Refresh after ensuring the All_Done tab is accessible.'+
-      (report.sourceError ? ' Error: '+escapeHtml(report.sourceError) : '')+'</div>';
-  } else {
-    html+='<div class="filter-bar">'+dsSelect('dsReportDate','Order date',
-      report.dates.slice().reverse().map(d=>[d,d]),selectedDate)+'</div>';
-    html+='<div class="section-note">Estimated waste = 0 when daily orders are 0; otherwise max(0, DailyStock − daily sold). This is unused daily prepaid capacity, not audited physical spoilage. Missing pack rows in a reported date are treated as zero orders per the configured business rule.</div>';
-    if(report.status==='quality_warning'||(report.issues||[]).length){
-      html+='<div class="section-note" style="color:var(--warn)">Data quality: '+
-        escapeHtml((report.issues||[]).slice(0,3).join(' | '))+'</div>';
-    }
-    const history=report.dates.slice(-14).map(date=>{
-      const rows=report.byDate.filter(r=>r.date===date);
-      const total=key=>rows.length===items.length&&rows.every(r=>r[key]!==null)
-        ? rows.reduce((a,r)=>a+r[key],0):null;
-      return {date,orders:total('orders'),sold:total('sold'),waste:total('waste')};
-    });
-    const maxUnits=Math.max(1,...history.flatMap(r=>[r.orders||0,r.sold||0,r.waste||0]));
-    html+='<div class="chart-box" style="margin-bottom:18px"><h3>Daily orders / sold / estimated waste</h3>'+
-      '<div style="display:grid;gap:10px">'+history.map(r=>'<div style="display:grid;grid-template-columns:90px 1fr 145px;gap:10px;align-items:center;font-size:12px"><span class="dim">'+escapeHtml(r.date)+'</span><div style="display:grid;gap:3px">'+
-      [['orders','var(--accent)'],['sold','var(--seg-a)'],['waste','var(--warn)']].map(([key,color])=>'<div style="height:6px;width:'+(((r[key]||0)/maxUnits)*100).toFixed(2)+'%;background:'+color+';border-radius:3px"></div>').join('')+
-      '</div><span>'+dsNumber(r.orders)+' / '+dsNumber(r.sold)+' / '+dsNumber(r.waste)+'</span></div>').join('')+
-      '</div><div class="section-note" style="margin:12px 0 0">Orange = Orders · Green = Sold · Yellow = Estimated Waste</div></div>';
-  }
-  html+='<div class="section-title">Coverage by city</div>';
-  if(!byCitySorted.length) html+='<div class="section-note">No catalog matches yet.</div>';
-  else html+='<div class="chart-box" style="margin-bottom:16px"><div style="display:grid;gap:12px">'+byCitySorted.map(c=>
-    '<div style="display:grid;grid-template-columns:minmax(95px,130px) 1fr 110px;gap:12px;align-items:center;font-size:12px"><span>'+escapeHtml(c.name)+'</span><div style="background:var(--panel-2);height:12px;border-radius:4px;overflow:hidden"><div style="width:'+((c.count/maxCity)*100).toFixed(2)+'%;height:100%;background:var(--seg-b)"></div></div><span>'+fmt(c.count)+' products</span></div>'
-  ).join('')+'</div></div>';
-  html+='<div class="table-wrap" style="max-height:340px;margin-bottom:20px"><table><thead><tr><th>City</th><th>Vendors</th><th>Matched products</th><th>Active</th><th>Seen yesterday</th><th>Impressions</th></tr></thead><tbody>'+
-    byCitySorted.map(c=>'<tr><td>'+escapeHtml(c.name)+'</td><td>'+fmt(c.vendors.size)+'</td><td>'+fmt(c.count)+'</td><td>'+fmt(c.active)+'</td><td>'+fmt(c.seen)+'</td><td>'+fmt(c.impressions)+'</td></tr>').join('')+'</tbody></table></div>';
-  html+='<div class="section-title">Product monitoring &amp; exceptions</div>'+
-    '<div class="filter-bar">'+dsSelect('dsCity','City',[['all','All cities'],...cities.map(c=>[c,c])],dsCity)+
-    dsSelect('dsState','Status',[['all','All statuses'],['attention','Needs attention'],['seen','Seen yesterday'],['not_found','Missing in MainData'],['ambiguous','Ambiguous ID']],dsState)+
-    '<input id="dsSearch" placeholder="Search Product ID, vendor or title…" style="min-width:180px;flex:1;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:9px"></div>'+
-    '<div class="section-note">'+fmt(shown.length)+' of '+fmt(items.length)+' tracked PackIDs. Daily Orders and Sold = All_Done / ReportOrderDaily for the selected date. Observed From/To runs from the first impression bucket to the end of the last impression bucket. This is not proof of continuous availability: quiet periods and gaps remain unknown.</div>';
-  html+='<div class="table-wrap" style="max-height:550px;margin-bottom:20px"><table><thead><tr><th>Product ID</th><th>Product</th><th>Vendor / ID</th><th>City</th><th>Marketing Area</th><th>Status</th><th>DailyStock</th><th>Daily Orders</th><th>Daily Sold</th><th>Estimated Waste</th><th>Order Activity</th><th>Observed From</th><th>Observed To</th><th>Observed 30m Buckets</th><th>Price (T)</th><th>SF Discount (T)</th><th>Impressions Y</th><th>Match key</th></tr></thead><tbody id="dsProductsBody">'+
-    shown.map(r=>{const [status,kind]=dsStatus(r);return '<tr data-ds-search="'+escapeAttr([r.productId,r.title||'',r.vendorName||'',r.vendorId||'',r.city||''].join(' ').toLowerCase())+'"><td style="font-family:var(--mono)">'+escapeHtml(r.productId)+'</td><td>'+escapeHtml(r.title||'—')+'</td><td>'+escapeHtml((r.vendorName||'—')+(r.vendorId?' · '+r.vendorId:''))+'</td><td>'+escapeHtml(r.city||'—')+'</td><td>'+escapeHtml(r.area||'—')+'</td><td style="'+dsStatusStyle(kind)+'">'+escapeHtml(status)+'</td><td>'+dsNumber(r.dailyStock)+'</td><td>'+dsNumber(reportByPack.get(String(r.productId)+'|'+String(r.vendorId))?.orders)+'</td><td>'+dsNumber(reportByPack.get(String(r.productId)+'|'+String(r.vendorId))?.sold)+'</td><td>'+dsNumber(reportByPack.get(String(r.productId)+'|'+String(r.vendorId))?.waste)+'</td><td>'+escapeHtml(reportByPack.has(String(r.productId)+'|'+String(r.vendorId)) ? (reportByPack.get(String(r.productId)+'|'+String(r.vendorId)).activeByOrder?'Ordered':'No order') : '—')+'</td><td>'+escapeHtml(r.observedExposure ? r.observedExposure.firstSeenBucket : '—')+'</td><td>'+escapeHtml(r.observedExposure ? (r.observedExposure.lastBucketEnd||r.observedExposure.lastSeenBucket) : '—')+'</td><td>'+dsNumber(r.observedExposure ? r.observedExposure.observedBuckets : null)+'</td><td>'+dsMoney(r.price)+'</td><td>'+dsMoney(r.snappDiscountToman)+'</td><td>'+dsNumber(r.impressionsYesterday)+'</td><td>'+escapeHtml(r.matchedBy||'—')+'</td></tr>';}).join('')+
+
+  html+='<div class="stat-row">'+
+    dsMetric('Orders',dsNum(orders))+
+    dsMetric('Sold',dsNum(sold))+
+    dsMetric('Impressions',dsNum(impressions))+
+    dsMetric('Conversion',conversion)+
+    dsMetric('Estimated waste',dsNum(waste))+
+    dsMetric('Active pack-days',dsNum(countActive))+
+    '</div>';
+  html+='<div class="stat-row">'+
+    dsMetric('Orders MTD',dsNum(mtdOrders))+
+    dsMetric('Sold MTD',dsNum(mtdSold))+
+    dsMetric('Packs',dsNum(scopedItems.length))+
+    dsMetric('Daily capacity',dsNum(stock))+
+    dsMetric('Average rating',rating.avg===null?'—':rating.avg.toFixed(2))+
+    '</div>';
+
+  const dailyCov=report.dates.length?report.dates[0]+' → '+report.dates[report.dates.length-1]:'—';
+  html+='<div class="section-note" style="margin-top:8px;margin-bottom:18px">'+
+    'Daily orders/sold: ReportOrderDaily ('+dsEscape(dailyCov)+'). MTD: MainData.NewMonthPO/NewMonthPS. '+
+    'Conversion = Orders / Impressions. Impression is a single undated yesterday snapshot, provisionally assigned to '+
+    dsEscape(impressionDate||'unknown')+'; historical conversion is unavailable.</div>';
+  if(rawQuality.length)html+='<div class="section-note" style="color:var(--warn)">Source warnings: '+dsEscape(rawQuality.slice(0,2).join(' | '))+'</div>';
+
+  // Vendor breakdown — one compact table, matching the current period.
+  html+='<div class="section-title" style="margin-top:20px">By vendor</div>'+
+    '<div class="table-wrap" style="max-height:370px"><table><thead><tr>'+
+    '<th>Vendor</th><th>Packs</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Conversion</th>'+
+    '<th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Avg rating</th></tr></thead><tbody>'+
+    groups.map(g=>'<tr><td>'+dsEscape(g.vendorName)+'</td><td>'+dsNum(g.packs.size)+'</td>'+
+      '<td>'+dsNum(g.orders)+'</td><td>'+dsNum(g.sold)+'</td>'+
+      '<td>'+dsNum(g.impressionKnown?g.impressions:null)+'</td>'+
+      '<td>'+dsPct(g.impressionKnown?g.orders:null,g.impressionKnown?g.impressions:null)+'</td>'+
+      '<td>'+dsNum(g.unknownWaste?null:g.waste)+'</td><td>'+dsNum(g.mtdOrders)+'</td>'+
+      '<td>'+dsNum(g.mtdSold)+'</td><td>'+(g.avgRate===null?'—':g.avgRate.toFixed(2))+'</td></tr>').join('')+
     '</tbody></table></div>';
-  html+='<div class="section-title">Matched vendors — context only</div><div class="section-note">The M41 order counts below cover ALL products of each vendor, not just the Dedicated Supply items; do not sum them as Dedicated Supply sales.</div>'+
-    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Vendor / ID</th><th>City</th><th>Area</th><th>Tracked products</th><th>Active</th><th>DS product impressions Y</th><th>All-product M41 orders Y</th><th>All-product M41 orders MTD</th></tr></thead><tbody>'+
-    vendors.map(v=>'<tr><td>'+escapeHtml(v.name+' · '+v.id)+'</td><td>'+escapeHtml(v.city)+'</td><td>'+escapeHtml(v.area)+'</td><td>'+fmt(v.productCount)+'</td><td>'+fmt(v.active)+'</td><td>'+fmt(v.impressions)+'</td><td>'+dsNumber(v.ordersYesterday)+'</td><td>'+dsNumber(v.ordersMtd)+'</td></tr>').join('')+'</tbody></table></div>';
+
+  html+='<div class="section-title" style="margin-top:20px">Product × day</div>'+
+    '<div class="filter-bar" style="margin-bottom:10px"><input id="dsSearch" class="search-box" value="'+escapeAttr(dsSearchText)+'" placeholder="Search pack, product, vendor…" style="max-width:320px"></div>'+
+    '<div class="table-wrap" style="max-height:570px"><table><thead><tr>'+
+    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Conversion</th><th>Waste</th><th>Rating</th>'+
+    '</tr></thead><tbody id="dsProductRows">'+
+    selectedRows.slice().sort((a,b)=>b.date.localeCompare(a.date)||b.orders-a.orders)
+      .map(r=>'<tr data-search="'+escapeAttr((r.date+' '+r.packId+' '+r.title+' '+r.vendorName).toLowerCase())+'">'+
+        '<td>'+dsEscape(r.date)+'</td><td>'+dsEscape(r.title)+' <span class="dim">#'+dsEscape(r.packId)+'</span></td>'+
+        '<td>'+dsEscape(r.vendorName)+'</td><td>'+dsNum(r.orders)+'</td><td>'+dsNum(r.sold)+'</td>'+
+        '<td>'+dsNum(r.impressions)+'</td><td>'+dsEscape(r.conversion)+'</td><td>'+dsNum(r.waste)+'</td>'+
+        '<td>'+(r.rate===null?'—':Number(r.rate).toFixed(2))+'</td></tr>').join('')+
+    '</tbody></table></div>';
+
+  // Rating analysis, fixed bands: 0–2, 2–4, 4–6, 6–8, 8–10, missing.
+  const bands=['0–2','2–4','4–6','6–8','8–10','No rating'];
+  html+='<div class="section-title" style="margin-top:20px">Rating analysis</div>'+
+    '<div class="chart-box" style="padding:18px">'+
+    '<div style="display:flex;gap:22px;align-items:center;flex-wrap:wrap">'+
+    '<div><div class="label">Average rating</div><div class="value">'+
+      (rating.avg===null?'—':rating.avg.toFixed(2))+'</div><div class="dim">'+dsNum(rating.rated.length)+' rated / '+dsNum(rating.denom)+' packs</div></div>'+
+    '<div style="display:flex;flex:1;min-width:220px;gap:12px;align-items:flex-end;justify-content:space-between">'+
+      bands.map(k=>{const count=rating.counts[k];const p=rating.denom?count/rating.denom:0;
+        return '<div style="flex:1;min-width:32px;text-align:center">'+
+        '<div style="height:72px;display:flex;align-items:flex-end;justify-content:center">'+
+        '<div style="width:75%;height:'+Math.max(1,Math.round(p*72))+'px;background:var(--accent);border-radius:4px 4px 0 0"></div></div>'+
+        '<div style="font-size:12px;margin-top:5px">'+dsNum(count)+'</div>'+
+        '<div class="dim" style="font-size:10px;white-space:nowrap">'+dsEscape(k)+'</div></div>';}).join('')+
+    '</div></div></div>';
+  html+='<div class="section-note" style="margin-top:12px">Waste: 0 when Orders=0; otherwise max(0, DailyStock−Sold). Operational estimate, not audited spoilage. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; avoid comparing non-matching periods.</div>';
   return html;
 }
-document.getElementById('root').addEventListener('change',event=>{
+document.getElementById('root').addEventListener('change',e=>{
   if(currentPanel!=='dedicatedSupply')return;
-  if(event.target.id==='dsCity'){ dsCity=event.target.value; render(); }
-  if(event.target.id==='dsState'){ dsState=event.target.value; render(); }
-  if(event.target.id==='dsReportDate'){ dsReportDate=event.target.value; render(); }
+  if(e.target.id==='dsReportDate'){dsReportDate=e.target.value;render();}
+  if(e.target.id==='dsVendorFilter'){dsVendorFilter=e.target.value;render();}
 });
-document.getElementById('root').addEventListener('input',event=>{
-  if(currentPanel!=='dedicatedSupply'||event.target.id!=='dsSearch')return;
-  const q=event.target.value.trim().toLowerCase();
-  document.querySelectorAll('#dsProductsBody tr').forEach(r=>{r.style.display=(r.dataset.dsSearch||'').includes(q)?'':'none';});
+document.getElementById('root').addEventListener('input',e=>{
+  if(currentPanel!=='dedicatedSupply'||e.target.id!=='dsSearch')return;
+  dsSearchText=e.target.value;
+  const q=dsSearchText.toLowerCase().trim();
+  document.querySelectorAll('#dsProductRows tr').forEach(row=>{
+    row.style.display=(row.dataset.search||'').includes(q)?'':'none';
+  });
 });
