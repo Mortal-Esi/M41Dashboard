@@ -26,7 +26,7 @@ function dsCombo(id,label,options,value) {
 function dsBucket(rate) {
   if (rate===null||rate===undefined||!Number.isFinite(Number(rate)))return 'No rating';
   const n=Number(rate);
-  if(n<0||n>10)return 'No rating';
+  if(n<=0||n>10)return 'No rating';
   if(n<2)return '0–2';
   if(n<4)return '2–4';
   if(n<6)return '4–6';
