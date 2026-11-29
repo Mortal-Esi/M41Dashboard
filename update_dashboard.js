@@ -1344,9 +1344,11 @@ async function main() {
   // Impression is a rolling yesterday-only snapshot with NO date column.
   // Associate with the day preceding the refresh in Asia/Tehran as an
   // explicit assumption. Historical impression is not imputed.
-  const tehranToday=new Intl.DateTimeFormat('en-CA',{
+  const tehranParts=new Intl.DateTimeFormat('en-US',{
     timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit',
-  }).format(new Date());
+  }).formatToParts(new Date());
+  const datePart=kind=>tehranParts.find(p=>p.type===kind)?.value;
+  const tehranToday=[datePart('year'),datePart('month'),datePart('day')].join('-');
   const sourceYesterday=new Date(tehranToday+'T00:00:00Z');
   sourceYesterday.setUTCDate(sourceYesterday.getUTCDate()-1);
   dedicatedSupply.impressionSnapshotDate=sourceYesterday.toISOString().slice(0,10);
