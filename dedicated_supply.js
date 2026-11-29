@@ -197,6 +197,8 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
     const ord=orderByVendor.get(vendorId);
     const actualPackOrders=numberOf(field(r,['PO']));
     const actualPackSold=numberOf(field(r,['PS']));
+    const mtdOrders=numberOf(field(r,['NewMonthPO']));
+    const mtdSold=numberOf(field(r,['NewMonthPS']));
     const seenWindow=packId && bucketsByPack.has(packId)
       ? observedExposure(bucketsByPack.get(packId), impressionSlots)
       : null;
@@ -209,6 +211,7 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
       impressionsYesterday:packId && impressionByPack.has(packId) ? impressionByPack.get(packId) : null,
       ordersYesterday:actualPackOrders,
       soldYesterday:actualPackSold,
+      mtdOrders, mtdSold,
       observedExposure:seenWindow,
       availabilityStart:null, availabilityEnd:null,
       vendorM41OrdersYesterday:ord ? numberOf(ord.M41VO) : null,
@@ -232,6 +235,8 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
       soldYesterday:matched.every(r=>r.soldYesterday!==null)
         ? matched.reduce((a,r)=>a+r.soldYesterday,0) : null,
       soldCoverage:matched.filter(r=>r.soldYesterday!==null).length,
+      mtdOrders:matched.length && matched.every(r=>r.mtdOrders!==null) ? matched.reduce((a,r)=>a+r.mtdOrders,0) : null,
+      mtdSold:matched.length && matched.every(r=>r.mtdSold!==null) ? matched.reduce((a,r)=>a+r.mtdSold,0) : null,
       actualAvailabilityCoverage:0,
       observedExposureCoverage:matched.filter(r=>r.observedExposure!==null).length,
       ambiguous:items.filter(r=>r.matchStatus==='ambiguous').length,
