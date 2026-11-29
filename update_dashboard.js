@@ -26,6 +26,7 @@ const { google } = require('googleapis');
 const { buildCoverageHistory, buildLeadsModule, readDailyJiraFile } = require('./history_modules');
 const { buildCpoSummary } = require('./cpo_summary');
 const { buildDedicatedSupply } = require('./dedicated_supply');
+const { parseReportOrderDaily, enrichDedicatedReport } = require('./dedicated_order_daily');
 
 // ============================================================
 // CONFIG — edit these lines
@@ -52,6 +53,7 @@ const SHEET_NAMES = {
   bi: 'BI',
   impression: 'Impression',
   cpoBudget: 'CPO_Budget_MTD',
+  reportOrderDaily: 'ReportOrderDaily',
 };
 
 const COVERAGE_SHEET_NAMES = {
@@ -111,6 +113,21 @@ async function withSheetQuotaRetry(operation, label) {
 async function listSheetTitles(sheets, spreadsheetId) {
   const res = await sheets.spreadsheets.get({ spreadsheetId, fields: 'sheets.properties.title' });
   return (res.data.sheets || []).map((s) => s.properties.title);
+}
+
+
+// One batch read (five columns total) rather than 41K x 23 cells.
+// Google ranges preserve source row indexing across the three value ranges.
+async function fetchReportOrderDaily(sheets, spreadsheetId, packIds) {
+  const tab=SHEET_NAMES.reportOrderDaily;
+  const range=name=>"'"+tab+"'!"+name;
+  const res=await withSheetQuotaRetry(()=>sheets.spreadsheets.values.batchGet({
+    spreadsheetId,
+    ranges:[range('A1:B'),range('F1:F'),range('O1:P')],
+    valueRenderOption:'FORMATTED_VALUE',
+  }), 'ReportOrderDaily');
+  const blocks=(res.data.valueRanges||[]).map(x=>x.values||[]);
+  return parseReportOrderDaily(blocks,packIds);
 }
 
 // ============================================================
@@ -1323,6 +1340,27 @@ async function main() {
   if (dsSourceStatus !== 'ok') {
     dedicatedSupply.status = dsSourceStatus;
     dedicatedSupply.sourceError = dsSourceError;
+  }
+  // Read reported orders/sold from All_Done / ReportOrderDaily, not MainData.PO/PS.
+  // Reporting is optional for the rest of the dashboard: on API failure show
+  // "unavailable", never silently fall back to a different metric definition.
+  if (dsSourceStatus === 'ok' && dedicatedSupply.items.length) {
+    try {
+      const dailyReport=await fetchReportOrderDaily(sheets,SPREADSHEET_ID,
+        dedicatedSupply.items.map(x=>x.productId));
+      dedicatedSupply.reportOrderDaily=enrichDedicatedReport(dedicatedSupply.items,dailyReport);
+      console.log('  Dedicated daily report: '+dailyReport.dates.length+' dates, '+
+        dailyReport.rows.length+' matching pack/date/vendor rows');
+    } catch(error) {
+      dedicatedSupply.reportOrderDaily={
+        status:'source_error',dates:[],latest:null,byDate:[],issues:[],
+        sourceError:String(error.message||error).slice(0,250),
+        source:'All_Done / ReportOrderDaily',
+      };
+      console.warn('  Dedicated ReportOrderDaily unavailable — '+dedicatedSupply.reportOrderDaily.sourceError);
+    }
+  } else {
+    dedicatedSupply.reportOrderDaily={status:'missing',dates:[],latest:null,byDate:[],issues:[]};
   }
   console.log('  Dedicated Supply: '+dedicatedSupply.summary.tracked+' tracked, '
     +dedicatedSupply.summary.matched+' mapped products; status '+dedicatedSupply.status);
