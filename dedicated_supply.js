@@ -200,9 +200,9 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
     const actualPackSold=numberOf(field(r,['PS']));
     const mtdOrders=numberOf(field(r,['NewMonthPO']));
     const mtdSold=numberOf(field(r,['NewMonthPS']));
-    const seenWindow=packId && bucketsByPack.has(packId)
-      ? observedExposure(bucketsByPack.get(packId), impressionSlots)
-      : null;
+    const seenSlots=packId && bucketsByPack.has(packId)
+      ? bucketsByPack.get(packId).slice() : null;
+    const seenWindow=seenSlots ? observedExposure(seenSlots, impressionSlots) : null;
     return {
       productId:id, packId, matchStatus:'matched', matchedBy, dailyStock:source.dailyStock,
       vendorId, vendorName:textOf(r.Title), title:textOf(r.full_title), city:textOf(r.City),
@@ -214,6 +214,7 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
       soldYesterday:actualPackSold,
       mtdOrders, mtdSold,
       observedExposure:seenWindow,
+      impressionBySlot:seenSlots,
       availabilityStart:null, availabilityEnd:null,
       vendorM41OrdersYesterday:ord ? numberOf(ord.M41VO) : null,
       vendorM41OrdersMtd:ord ? numberOf(ord.NewMonthM41VO) : null,
@@ -239,6 +240,7 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
     missingStock:parsed.missingStock,
     idMappingNote:'ProductID joined to MainData.ProductID if present; fallback to MainData.PackID is unverified.',
     items, daily,
+    impressionSlots:Array.isArray(impressionSlots)?impressionSlots.slice():null,
     summary:{
       tracked:items.length, matched:matched.length,
       dailyStockCapacity:items.every(r=>r.dailyStock!==null) ? items.reduce((a,r)=>a+r.dailyStock,0) : null,
