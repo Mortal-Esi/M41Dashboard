@@ -75,55 +75,54 @@ function ymd(v) {
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
 }
 function mapDaily(raw, ids) {
-  if (raw === null) return {status:'missing', rows:[], days:[], issues:[], latest:null};
-  const idSet = new Set(ids);
-  const issues = [], rows = [], seen = new Set();
-  for (let i=0; i<raw.length; i++) {
-    const r = raw[i];
-    if (!Object.values(r).some(v => v !== null && textOf(v))) continue;
-    const date = ymd(field(r,['Date','OrderDate','Day']));
-    const id = idOf(field(r,ID_FIELDS));
-    if (!date || !id) { issues.push('Row '+(i+2)+': Date (YYYY-MM-DD) or ProductID missing'); continue; }
-    if (!idSet.has(id)) { issues.push('Row '+(i+2)+': ProductID not in first tab'); continue; }
-    const vendorId = idOf(field(r,['VendorID','Vendor ID']));
-    const grain = date+'|'+id+'|'+vendorId;
-    if (seen.has(grain)) { issues.push('Row '+(i+2)+': duplicate Date × ProductID × VendorID'); continue; }
-    seen.add(grain);
-    const purchased = numberOf(field(r,['PurchasedQty']));
-    const sold = numberOf(field(r,['SoldQty']));
-    if (purchased === null || sold === null || !Number.isInteger(purchased) || !Number.isInteger(sold)) {
-      issues.push('Row '+(i+2)+': PurchasedQty / SoldQty must be non-negative integers');
-      continue;
-    }
-    const opening = numberOf(field(r,['OpeningStockQty']));
-    const waste = numberOf(field(r,['WasteQty']));
-    const returned = numberOf(field(r,['ReturnedQty']));
-    const closingReported = numberOf(field(r,['ClosingStockQty']));
-    const unitCost = numberOf(field(r,['UnitCostToman']));
-    const netSales = numberOf(field(r,['NetSalesToman']));
-    const availabilityFromRaw=field(r,['AvailableFrom','AvailabilityFrom','AvailableStart']);
-    const availabilityToRaw=field(r,['AvailableTo','AvailabilityTo','AvailableEnd']);
-    const availabilityFrom=clock(availabilityFromRaw), availabilityTo=clock(availabilityToRaw);
-    if (availabilityFromRaw && !availabilityFrom) issues.push('Row '+(i+2)+': invalid AvailableFrom HH:MM');
-    if (availabilityToRaw && !availabilityTo) issues.push('Row '+(i+2)+': invalid AvailableTo HH:MM');
-    const fullyReconciled = opening !== null && waste !== null && returned !== null;
-    const closingExpected = fullyReconciled ? opening+purchased-sold-waste-returned : null;
-    if (closingExpected !== null && closingExpected < 0)
-      issues.push('Row '+(i+2)+': negative expected closing stock');
-    if (closingReported !== null && closingExpected !== null && Math.abs(closingExpected-closingReported)>0.001)
-      issues.push('Row '+(i+2)+': closing stock does not reconcile');
+  if(raw===null)return {status:'missing',rows:[],days:[],issues:[],latest:null};
+  const tracked=new Set(ids.map(idOf)),rows=[],issues=[],seen=new Set();
+  for(let i=0;i<raw.length;i++){
+    const r=raw[i]||{};
+    if(!Object.values(r).some(v=>textOf(v)))continue;
+    const date=ymd(field(r,['Date','OrderDate','Day','تاریخ']));
+    const productId=idOf(field(r,ID_FIELDS));
+    if(!date||!productId){issues.push('History row '+(i+2)+': invalid Date / ProductID');continue;}
+    if(!tracked.has(productId)){issues.push('History row '+(i+2)+': product not tracked by Dedicated tab');continue;}
+    const vendorId=idOf(field(r,['VendorID','Vendor ID','RestaurantID']));
+    const key=date+'|'+productId+'|'+vendorId;
+    if(seen.has(key)){issues.push('History row '+(i+2)+': duplicate Date / ProductID / VendorID');continue;}
+    seen.add(key);
+    const sold=numberOf(field(r,['SoldQty','TotalPackSold','Sold','Sales','SoldQuantity','PS','فروش']));
+    const waste=numberOf(field(r,['WasteQty','Waste','WastedQty','WasteQuantity','ویست']));
+    const orders=numberOf(field(r,['ReportOrders','Orders','TotalPackOrders','OrderQty','PO']));
+    const purchased=numberOf(field(r,['PurchasedQty']));
+    const opening=numberOf(field(r,['OpeningStockQty']));
+    const returned=numberOf(field(r,['ReturnedQty']));
+    const stockExplicit=numberOf(field(r,['StockQty','DailyStock','TotalStock','AvailableStock','Stock','استاک']));
+    // If historical quantities are audited but Stock is absent, sold + waste
+    // is a transparent accounted-stock denominator, NOT contracted capacity.
+    const stock=stockExplicit!==null?stockExplicit:
+      (sold!==null&&waste!==null ? sold+waste : null);
+    const stockBasis=stockExplicit!==null?'reported_stock':
+      (stock!==null?'derived_sold_plus_waste':'unavailable');
+    const wasteSource=textOf(field(r,['WasteSource','WasteBasis','DataSource','Source']))||'Historical recorded';
+    if(sold===null){issues.push('History row '+(i+2)+': Sold missing');continue;}
+    if(stock!==null&&waste!==null&&sold+waste>stock+0.001)
+      issues.push('History row '+(i+2)+': Sold + Waste exceeds stock');
+    const fullyReconciled=opening!==null&&purchased!==null&&waste!==null&&returned!==null;
+    const closingExpected=fullyReconciled?opening+purchased-sold-waste-returned:null;
+    const closingReported=numberOf(field(r,['ClosingStockQty']));
+    const availabilityFrom=clock(field(r,['AvailableFrom','AvailabilityFrom','AvailableStart']));
+    const availabilityTo=clock(field(r,['AvailableTo','AvailabilityTo','AvailableEnd']));
+    const unitCost=numberOf(field(r,['UnitCostToman']));
+    const netSales=numberOf(field(r,['NetSalesToman']));
     rows.push({
-      date, productId:id, vendorId, purchased, sold, opening, waste, returned,
-      availabilityFrom, availabilityTo,
-      closing: closingReported !== null ? closingReported : closingExpected,
-      available: opening !== null ? opening+purchased : null,
-      unitCost, netSales,
-      estimatedContribution: unitCost !== null && netSales !== null ? netSales - sold*unitCost : null,
+      date,productId,vendorId,orders,sold,waste,stock,stockBasis,wasteSource,
+      purchased,opening,returned,availabilityFrom,availabilityTo,
+      available:stock,closing:closingReported!==null?closingReported:closingExpected,
+      unitCost,netSales,estimatedContribution:unitCost!==null&&netSales!==null?netSales-sold*unitCost:null,
     });
   }
-  const days = [...new Set(rows.map(r=>r.date))].sort();
-  return {status: issues.length ? 'quality_warning' : 'ok', rows, days, latest:days[days.length-1] || null, issues:issues.slice(0,80)};
+  const days=[...new Set(rows.map(r=>r.date))].sort();
+  return {status:issues.length?'quality_warning':'ok',rows,days,latest:days.at(-1)||null,issues:issues.slice(0,100)};
 }
+
 function observedExposure(bySlot, timeSlots) {
   if (!Array.isArray(bySlot) || !Array.isArray(timeSlots) || bySlot.length !== timeSlots.length) return null;
   const active = [];
