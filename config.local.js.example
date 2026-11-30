@@ -19,4 +19,8 @@ module.exports = {
   LEADS_SPREADSHEET_ID: 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE',
   // Optional: first tab = Product IDs; blank disables this module safely.
   DEDICATED_SUPPLY_SPREADSHEET_ID: '',
+  // Optional exact tab name holding Date × ProductID × VendorID sold/waste history.
+  // If omitted, the refresh script detects the unique compatible tab by its headers.
+  // Share this workbook with the service account as Editor for automated history append.
+  DEDICATED_SUPPLY_HISTORY_TAB: '',
 };
