@@ -112,6 +112,7 @@ function drawDedicatedSupplyWasteChart(){
   const ds=DATA.dedicatedSupply;
   const series=dsWasteSeries(ds,ds.items||[]);
   const points=series.rows;
+  drawDedicatedSupplyImpressionChart();
   if(typeof charts!=='undefined'&&charts.dsWasteTrend){charts.dsWasteTrend.destroy();delete charts.dsWasteTrend;}
   if(!points.length)return;
   charts.dsWasteTrend=new Chart(canvas,{
@@ -173,6 +174,28 @@ function dsSlotTooltip(item,slots){
   if(!Array.isArray(item?.impressionBySlot)||item.impressionBySlot.length!==slots.length)return 'Detailed impression slots require next data refresh';
   return item.impressionBySlot.map((n,i)=>Number(n)>0?slots[i]+': '+dsNum(n):null).filter(Boolean).join(' | ')||'No impressions observed';
 }
+
+function drawDedicatedSupplyImpressionChart(){
+  if(typeof charts!=='undefined'&&charts.dsImpressionByTime){charts.dsImpressionByTime.destroy();delete charts.dsImpressionByTime;}
+  const canvas=document.getElementById('dsImpressionByTime'),ds=DATA?.dedicatedSupply;
+  if(!canvas||!ds)return;
+  const lastDate=ds.reportOrderDaily?.latest||(ds.reportOrderDaily?.dates||[]).at(-1);
+  const selected=dsReportDate==='latest'?lastDate:dsReportDate;
+  if(selected==='all'||selected!==ds.impressionSnapshotDate)return;
+  const slots=ds.impressionSlots||[];
+  const items=(ds.items||[]).filter(x=>dsVendorFilter==='all'||String(x.vendorId)===dsVendorFilter);
+  const counts=dsSlotsSum(items,slots);
+  if(!counts)return;
+  charts.dsImpressionByTime=new Chart(canvas,{
+    type:'bar',data:{labels:slots,datasets:[{label:'Impressions',data:counts,
+      backgroundColor:'#4C8CFF',borderRadius:3}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},
+      tooltip:{callbacks:{label:c=>'Impressions: '+dsNum(c.parsed.y),
+        afterLabel:c=>'30-minute slot beginning '+slots[c.dataIndex]}}},
+      scales:{y:{beginAtZero:true,ticks:{precision:0},grid:{color:'#262E3A'}},
+        x:{ticks:{maxTicksLimit:12,maxRotation:0},grid:{display:false}}}}
+  });
+}
 function renderDedicatedSupply(){
   const ds=DATA.dedicatedSupply;
   if(!ds)return '<div class="empty-state">Refresh the encrypted dashboard data to activate Dedicated Supply.</div>';
@@ -205,6 +228,7 @@ function renderDedicatedSupply(){
   const singleDate=date!=='all'?selectedDate:null;
   const impressionAligned=!!singleDate&&singleDate===impressionDate;
   const impressionSlots=Array.isArray(ds.impressionSlots)?ds.impressionSlots:[];
+  const impressionSeries=impressionAligned?dsSlotsSum(scopedItems,impressionSlots):null;
   const impressions=impressionAligned&&scopedItems.length&&scopedItems.every(x=>x.impressionsYesterday!==null)
     ?scopedItems.reduce((a,x)=>a+x.impressionsYesterday,0):null;
   const overallExposure=impressionAligned?dsExposure(scopedItems,impressionSlots):null;
@@ -281,6 +305,11 @@ function renderDedicatedSupply(){
     dsMetric('Average rating',rating.avg===null?'—':rating.avg.toFixed(2))+
     '</div>';
 
+  if(impressionAligned)html+='<div class="section-title" style="margin-top:20px">Impressions by time · '+dsEscape(impressionDate)+'</div>'+
+    (impressionSeries?
+      '<div class="chart-box" style="padding:18px"><div style="height:250px"><canvas id="dsImpressionByTime"></canvas></div></div>':
+      '<div class="section-note">The half-hour impression chart requires a dashboard data refresh. First/last impression times are available in the tables.</div>')+
+    '<div class="section-note" style="margin-top:8px">Counts are per 30-minute bucket. A gap without impressions does not prove a pack was unavailable.</div>';
   const dailyCov=report.dates.length?report.dates[0]+' → '+report.dates[report.dates.length-1]:'—';
   html+='<div class="section-note" style="margin-top:8px;margin-bottom:18px">'+
     'Daily orders/sold: ReportOrderDaily ('+dsEscape(dailyCov)+'). MTD: MainData.NewMonthPO/NewMonthPS. '+
