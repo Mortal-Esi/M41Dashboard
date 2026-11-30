@@ -71,8 +71,10 @@ function clock(v) {
   return String(hh).padStart(2,'0')+':'+match[2];
 }
 function ymd(v) {
-  const s = textOf(v);
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+  const s=textOf(v);
+  if(/^\d{4}-\d{2}-\d{2}$/.test(s))return s;
+  const m=/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  return m?m[3]+'-'+m[1].padStart(2,'0')+'-'+m[2].padStart(2,'0'):null;
 }
 function mapDaily(raw, ids) {
   if(raw===null)return {status:'missing',rows:[],days:[],issues:[],latest:null};
@@ -219,6 +221,18 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
   });
   const matched=items.filter(r=>r.matchStatus==='matched');
   const daily=mapDaily(dailyRaw,parsed.ids);
+  // Historical sheets may have omitted VendorID when ProductID was unique.
+  // Use only an unambiguous mapping, never an arbitrary vendor guess.
+  const ownerByProduct=new Map();
+  for(const item of matched){
+    if(!ownerByProduct.has(item.productId))ownerByProduct.set(item.productId,new Set());
+    ownerByProduct.get(item.productId).add(String(item.vendorId));
+  }
+  for(const r of daily.rows){
+    if(r.vendorId)continue;
+    const matches=ownerByProduct.get(r.productId);
+    if(matches?.size===1)r.vendorId=[...matches][0];
+  }
   return {
     status:parsed.ids.length ? 'ok' : 'empty_ids',
     sourceTab, idHeader:parsed.header, duplicates:parsed.duplicates, invalidIds:parsed.invalidRows,
