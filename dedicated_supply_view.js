@@ -5,6 +5,8 @@
 let dsReportDate='latest';
 let dsVendorFilter='all';
 let dsSearchText='';
+let dsWasteVendorFilter='all';
+let dsWasteItemFilter='all';
 PANEL_RENDERERS.dedicatedSupply=()=>renderDedicatedSupply();
 
 function dsNum(v) { return v===null||v===undefined||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString('en-US'); }
@@ -64,6 +66,78 @@ function dsGroups(rows,itemsByKey) {
   }
   return [...groups.values()].sort((a,b)=>b.orders-a.orders);
 }
+// Build the complete calendar timeline, with null gaps for dates without valid stock.
+function dsWasteSeries(ds,items) {
+  const cutoff=ds.impressionSnapshotDate||'9999-12-31';
+  const rows=(ds.daily?.rows||[]).filter(r=>r.date<=cutoff)
+    .filter(r=>dsWasteVendorFilter==='all'||String(r.vendorId)===dsWasteVendorFilter)
+    .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
+  const grouped=new Map();
+  for(const r of rows) {
+    if(!grouped.has(r.date))grouped.set(r.date,{date:r.date,waste:0,stock:0,valid:0,incomplete:0,estimated:0,recorded:0});
+    const d=grouped.get(r.date);
+    const stock=r.stock, waste=r.waste, sold=r.sold;
+    // A history row with known stock and waste is valid only when quantities reconcile.
+    if(stock!==null&&waste!==null&&sold!==null&&stock>0&&
+       Number.isFinite(stock)&&Number.isFinite(waste)&&sold+waste<=stock+0.001) {
+      d.stock+=stock;d.waste+=waste;d.valid++;
+      if(/reportorderdaily|estimated/i.test(r.wasteSource||''))d.estimated++;
+      else d.recorded++;
+    } else if((r.orders!==null&&r.orders>0)||(sold!==null&&sold>0)) {
+      d.incomplete++;
+    }
+  }
+  const dates=[...grouped.keys()].sort();
+  if(!dates.length)return {rows:[],validDays:0,totalDays:0,start:null,end:cutoff};
+  // Avoid synthesizing zero waste for days with no historical observation.
+  const result=[];
+  for(let day=new Date(dates[0]+'T00:00:00Z');day.toISOString().slice(0,10)<=cutoff;
+      day.setUTCDate(day.getUTCDate()+1)) {
+    const date=day.toISOString().slice(0,10);
+    const d=grouped.get(date);
+    const pct=d&&d.valid>0&&d.incomplete===0?d.waste/d.stock*100:null;
+    result.push({date,pct,stock:d?.stock??null,waste:d?.waste??null,
+      valid:d?.valid||0,incomplete:d?.incomplete||0,
+      source:d?.estimated&&d.recorded?'Mixed':d?.estimated?'Estimated':'Historical'});
+    if(result.length>3650)break;
+  }
+  return {rows:result,validDays:result.filter(x=>x.pct!==null).length,
+    totalDays:result.length,start:dates[0],end:cutoff};
+}
+function drawDedicatedSupplyWasteChart(){
+  const canvas=document.getElementById('dsWasteTrend');
+  if(!canvas||!DATA?.dedicatedSupply)return;
+  const ds=DATA.dedicatedSupply;
+  const series=dsWasteSeries(ds,ds.items||[]);
+  const points=series.rows;
+  if(typeof charts!=='undefined'&&charts.dsWasteTrend){charts.dsWasteTrend.destroy();delete charts.dsWasteTrend;}
+  if(!points.length)return;
+  charts.dsWasteTrend=new Chart(canvas,{
+    type:'line',
+    data:{labels:points.map(x=>x.date),datasets:[{
+      label:'Waste / Allocated Stock',data:points.map(x=>x.pct),
+      borderColor:'#4C8CFF',backgroundColor:'rgba(76,140,255,0.09)',
+      pointBackgroundColor:points.map(x=>x.source==='Estimated'?'#F2B84B':'#4C8CFF'),
+      pointRadius:points.map(x=>x.pct===null?0:points.length>120?1.5:3),
+      spanGaps:false,tension:0.15,fill:true,
+    }]},
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{display:false},tooltip:{callbacks:{
+        label:ctx=>ctx.parsed.y===null?'Unavailable':('Waste: '+ctx.parsed.y.toFixed(1)+'%'),
+        afterLabel:ctx=>{const row=points[ctx.dataIndex];
+          return ['Wasted: '+dsNum(row.waste),'Allocated stock: '+dsNum(row.stock),
+            'Source: '+row.source,'Complete items: '+row.valid];}
+      }}},
+      scales:{
+        y:{beginAtZero:true,max:100,ticks:{callback:v=>v+'%'},
+          grid:{color:'#262E3A'}},
+        x:{grid:{display:false},ticks:{maxTicksLimit:12,maxRotation:0}}
+      }
+    }
+  });
+}
+
 function renderDedicatedSupply(){
   const ds=DATA.dedicatedSupply;
   if(!ds)return '<div class="empty-state">Refresh the encrypted dashboard data to activate Dedicated Supply.</div>';
@@ -128,6 +202,29 @@ function renderDedicatedSupply(){
       dsCombo('dsReportDate','Period',dateOptions,date)+
       dsCombo('dsVendorFilter','Vendor',[['all','All vendors'],...vendors],dsVendorFilter)+
     '</div>';
+
+  // Historical waste trend has independent Brand + Item filters; not coupled
+  // to the daily operational table's Period filter.
+  const eligibleItems=items.filter(x=>dsWasteVendorFilter==='all'||String(x.vendorId)===dsWasteVendorFilter);
+  const itemOptions=[['all','All items'],...eligibleItems.map(x=>[
+    String(x.productId),(x.title||x.productId)+' (#'+x.productId+')'])];
+  if(dsWasteItemFilter!=='all'&&!eligibleItems.some(x=>String(x.productId)===dsWasteItemFilter))
+    dsWasteItemFilter='all';
+  const wasteSeries=dsWasteSeries(ds,items);
+  html+='<div class="section-title" style="margin-top:20px">Daily waste rate · since project start</div>'+
+    '<div class="filter-bar" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">'+
+      dsCombo('dsWasteVendorFilter','Brand',[['all','All brands'],...vendors],dsWasteVendorFilter)+
+      dsCombo('dsWasteItemFilter','Item',itemOptions,dsWasteItemFilter)+
+    '</div>'+
+    '<div class="chart-box" style="padding:18px;margin-top:12px">'+
+      '<div style="height:290px"><canvas id="dsWasteTrend"></canvas></div>'+
+      '<div class="section-note" style="margin-top:10px">'+
+      'Daily waste % = Sum(Waste Qty) / Sum(Allocated Stock Qty) × 100, weighted by stock. '+
+      'Historical days use recorded waste; imported recent days use estimated unused capacity '+
+      '(DailyStock − Sold) only when Orders &gt; 0. Missing or unreconciled days are gaps, not zero. '+
+      'Amber points indicate estimated days. Coverage: '+dsNum(wasteSeries.validDays)+' / '+
+      dsNum(wasteSeries.totalDays)+' days · '+dsEscape(wasteSeries.start||'—')+' → '+
+      dsEscape(wasteSeries.end||'—')+'.</div></div>';
 
   html+='<div class="stat-row">'+
     dsMetric('Orders',dsNum(orders))+
@@ -198,6 +295,8 @@ document.getElementById('root').addEventListener('change',e=>{
   if(currentPanel!=='dedicatedSupply')return;
   if(e.target.id==='dsReportDate'){dsReportDate=e.target.value;render();}
   if(e.target.id==='dsVendorFilter'){dsVendorFilter=e.target.value;render();}
+  if(e.target.id==='dsWasteVendorFilter'){dsWasteVendorFilter=e.target.value;dsWasteItemFilter='all';render();}
+  if(e.target.id==='dsWasteItemFilter'){dsWasteItemFilter=e.target.value;render();}
 });
 document.getElementById('root').addEventListener('input',e=>{
   if(currentPanel!=='dedicatedSupply'||e.target.id!=='dsSearch')return;
