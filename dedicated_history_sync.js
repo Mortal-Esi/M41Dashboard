@@ -52,10 +52,36 @@ function planAppend(grid, report, items, yesterday) {
   if(!grid?.length||!validHeader(grid[0]))throw Error('Dedicated ledger header is missing or incompatible');
   if(report.status==='quality_warning'&&(report.invalid||report.duplicates))throw Error('ReportOrderDaily has invalid/duplicate tracked rows; refusing history append');
   const header=grid[0].map(val),c=cols(header);
+  if(!Array.isArray(report.fields)||report.fields.length<16)
+    throw Error('Full ReportOrderDaily columns unavailable; refusing partial-detail history append');
   const originalWidth=header.length;
   // Add provenance and stock columns without changing historical cells.
   for(const [fieldName,required] of [['orders','ReportOrders'],['stock','StockQty'],['source','WasteSource']]){
     if(c[fieldName]<0){c[fieldName]=header.length;header.push(required);}
+  }
+  // Preserve the 9 historical fields as-is. Existing semantic equivalents
+  // are reused (VendorTitle -> VendorName); every other source column is
+  // appended with its exact ReportOrderDaily header.
+  const aliasesBySource={
+    OrderDate:c.date,PackID:c.id,PackName:c.packName,
+    VendorID:c.vendor,VendorTitle:c.vendorName,
+    TotalPackOrders:c.orders,TotalPackSold:c.sold,
+  };
+  const detailDestinations=[];
+  const seenSource=new Set();
+  for(const source of report.fields){
+    const name=val(source),normalized=norm(name);
+    if(!name||seenSource.has(normalized))
+      throw Error('Blank or duplicate ReportOrderDaily source header: '+name);
+    seenSource.add(normalized);
+    let destination=aliasesBySource[name];
+    if(destination===undefined||destination<0)
+      destination=header.findIndex(h=>norm(h)===normalized);
+    if(destination<0){
+      destination=header.length;
+      header.push(name);
+    }
+    detailDestinations.push({source:name,destination});
   }
   const mapped=new Map(), mappingById=new Map();
   for(const item of items||[]){
@@ -107,6 +133,8 @@ function planAppend(grid, report, items, yesterday) {
     const credibleStock=orders>0&&capacity!==null&&sold<=capacity?capacity:null;
     if(orders>0&&capacity!==null&&sold>capacity)quality.push(key+' sold exceeds current stock setting; waste unavailable');
     const waste=credibleStock!==null?credibleStock-sold:null;
+    if(!row.details||!report.fields.every(name=>Object.prototype.hasOwnProperty.call(row.details,name)))
+      throw Error('Incomplete ReportOrderDaily detail for '+key+'; no partial row will be appended');
     const cells=Array(header.length).fill('');
     // Match the existing historical ledger's date text (M/D/YYYY).
     const [yyyy,mm,dd]=row.date.split('-');
@@ -120,6 +148,27 @@ function planAppend(grid, report, items, yesterday) {
     cells[c.waste]=waste===null?'':waste;
     cells[c.stock]=credibleStock===null?'':credibleStock;
     cells[c.source]='ReportOrderDaily | estimated unused capacity';
+    // Full daily source detail: 23 current columns, and future added
+    // nonempty headers, with original source types preserved where useful.
+    const numericSource=new Set(['Rate','Kitchen','CityID','MarketingAreaID',
+      'LunchOrders','DinnerOrders','IraniOrdersArea','FastFoodOrdersArea',
+      'TotalOrdersArea']);
+    const boolSource=new Set(['TopPack','TopAreas']);
+    const canonical=new Set(['OrderDate','PackID','VendorID','TotalPackOrders','TotalPackSold']);
+    for(const {source,destination} of detailDestinations){
+      if(canonical.has(source))continue;
+      const raw=row.details[source];
+      const value=val(raw);
+      if(value==='')continue;
+      if(numericSource.has(source)){
+        const n=Number(value.replace(/,/g,''));
+        if(!Number.isFinite(n))throw Error('Invalid '+source+' value for '+key);
+        cells[destination]=n;
+      } else if(boolSource.has(source)&&/^(TRUE|FALSE)$/i.test(value)){
+        cells[destination]=value.toUpperCase()==='TRUE';
+      } else cells[destination]=value;
+    }
+    // Ensure an empty source title cannot erase existing known item metadata.
     additions.push(cells);
     existing.add(key);
   }
