@@ -2926,6 +2926,7 @@ function drawCharts(){
   }
 
   if(currentPanel === 'coverageHistory') drawCoverageHistoryCharts(gridColor);
+  if(currentPanel === 'dedicatedSupply' && typeof drawDedicatedSupplyWasteChart === 'function') drawDedicatedSupplyWasteChart();
 
   if(currentPanel === 'orderShare' && !drill.orderShare.city){
     const os = DATA.orderShare;
