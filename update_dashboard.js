@@ -517,7 +517,7 @@ async function main() {
     try {
       const dsMetadata = await withSheetQuotaRetry(() => sheets.spreadsheets.get({
         spreadsheetId: DEDICATED_SUPPLY_SPREADSHEET_ID,
-        fields: 'sheets(properties(title,index,hidden,sheetType))',
+        fields: 'sheets(properties(title,index,hidden,sheetType,sheetId,gridProperties(columnCount)))',
       }), 'Dedicated metadata');
       const dsTabs = (dsMetadata.data.sheets || []).map(s => s.properties)
         .filter(p => !p.hidden && (!p.sheetType || p.sheetType === 'GRID'))
