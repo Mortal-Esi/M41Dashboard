@@ -25,7 +25,8 @@ const path = require('path');
 const { google } = require('googleapis');
 const { buildCoverageHistory, buildLeadsModule, readDailyJiraFile } = require('./history_modules');
 const { buildCpoSummary } = require('./cpo_summary');
-const { buildDedicatedSupply } = require('./dedicated_supply');
+const { buildDedicatedSupply, mapDaily } = require('./dedicated_supply');
+const { loadHistory, syncHistory } = require('./dedicated_history_sync');
 const { parseReportOrderDaily, enrichDedicatedReport } = require('./dedicated_order_daily');
 
 // ============================================================
@@ -42,7 +43,8 @@ const COVERAGE_SPREADSHEET_ID = process.env.COVERAGE_SPREADSHEET_ID || LOCAL_CON
 const DELIVERY_SPREADSHEET_ID = process.env.DELIVERY_SPREADSHEET_ID || LOCAL_CONFIG.DELIVERY_SPREADSHEET_ID || 'PASTE_YOUR_DELIVERY_SPREADSHEET_ID_HERE'; // per-day tabs of vendor delivery-radius snapshots
 const COVERAGE_HISTORY_SPREADSHEET_ID = process.env.COVERAGE_HISTORY_SPREADSHEET_ID || LOCAL_CONFIG.COVERAGE_HISTORY_SPREADSHEET_ID || 'PASTE_YOUR_COVERAGE_HISTORY_SPREADSHEET_ID_HERE'; // per-day tabs of area coverage snapshots
 const LEADS_SPREADSHEET_ID = process.env.LEADS_SPREADSHEET_ID || LOCAL_CONFIG.LEADS_SPREADSHEET_ID || 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE'; // M41_Leads: Lead Pool (<Month>) tabs + Overview (Total Vendor Target)
-const DEDICATED_SUPPLY_SPREADSHEET_ID = process.env.DEDICATED_SUPPLY_SPREADSHEET_ID || LOCAL_CONFIG.DEDICATED_SUPPLY_SPREADSHEET_ID || ''; // first tab: Product IDs; optional DedicatedSupplyDaily tab
+const DEDICATED_SUPPLY_SPREADSHEET_ID = process.env.DEDICATED_SUPPLY_SPREADSHEET_ID || LOCAL_CONFIG.DEDICATED_SUPPLY_SPREADSHEET_ID || '';
+const DEDICATED_SUPPLY_HISTORY_TAB = process.env.DEDICATED_SUPPLY_HISTORY_TAB || LOCAL_CONFIG.DEDICATED_SUPPLY_HISTORY_TAB || '';
 
 const SHEET_NAMES = {
   mainData: 'MainData',
@@ -68,7 +70,7 @@ const OUTPUT_PATH = path.join(__dirname, 'dashboard_data.json');
 async function getSheetsClient() {
   const auth = new google.auth.GoogleAuth({
     keyFile: SERVICE_ACCOUNT_KEY_PATH,
-    scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly'],
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
   const client = await auth.getClient();
   return google.sheets({ version: 'v4', auth: client });
@@ -509,7 +511,7 @@ async function main() {
   // ---- DEDICATED SUPPLY: first-tab Product IDs + optional product-level ledger ----
   // This is a separate Sheet and must be shared with the LOCAL service account.
   // A read failure must not break the rest of the dashboard refresh.
-  let dsIdGrid = [], dsDailyRaw = null, dsSourceTab = '';
+  let dsIdGrid = [], dsDailyRaw = null, dsSourceTab = '', dsHistory = null;
   let dsSourceStatus = 'not_configured', dsSourceError = '';
   if (DEDICATED_SUPPLY_SPREADSHEET_ID) {
     try {
@@ -532,23 +534,13 @@ async function main() {
         valueRenderOption: 'FORMATTED_VALUE',
       }), 'Dedicated rows');
       dsIdGrid = dsGridResponse.data.values || [];
-      const ledgerTab = dsTabs.find(p => /^(DedicatedSupplyDaily|DS_Daily)$/i.test(p.title));
-      if (ledgerTab) {
-        const ledgerResponse = await withSheetQuotaRetry(() => sheets.spreadsheets.values.get({
-          spreadsheetId: DEDICATED_SUPPLY_SPREADSHEET_ID,
-          range: sheetRange(ledgerTab.title),
-          valueRenderOption: 'FORMATTED_VALUE',
-        }), 'Dedicated daily ledger');
-        const grid = ledgerResponse.data.values || [];
-        if (grid.length) {
-          const headers = grid[0];
-          dsDailyRaw = grid.slice(1).map(row => {
-            const obj = {};
-            headers.forEach((h,i) => { obj[h] = row[i] === undefined ? null : row[i]; });
-            return obj;
-          });
-        } else dsDailyRaw = [];
-      }
+      // Detect the actual history tab by its header, not only by tab name.
+      // Never select the Dedicated product list or the Force tab.
+      dsHistory = await loadHistory(sheets, DEDICATED_SUPPLY_SPREADSHEET_ID,
+        dsTabs, DEDICATED_SUPPLY_HISTORY_TAB);
+      const grid = dsHistory.grid;
+      dsDailyRaw = grid.slice(1).map(row => Object.fromEntries(
+        grid[0].map((h,i) => [h, row[i] === undefined ? null : row[i]])));
       dsSourceStatus = 'ok';
       console.log('  Dedicated Supply: '+dsIdGrid.length+' source rows from '+dsSourceTab
         +'; daily ledger '+(dsDailyRaw === null ? 'not available' : dsDailyRaw.length+' rows'));
@@ -556,6 +548,8 @@ async function main() {
       dsSourceStatus = 'source_error';
       dsSourceError = String(err.message || err).slice(0,250);
       console.warn('  Dedicated Supply unavailable — '+dsSourceError);
+      // A configured Dedicated workbook must be kept in sync; never publish a green refresh with a stale ledger.
+      throw err;
     }
   } else {
     console.log('  Dedicated Supply skipped — set DEDICATED_SUPPLY_SPREADSHEET_ID in config.local.js');
@@ -1357,8 +1351,17 @@ async function main() {
   if (dsSourceStatus === 'ok' && dedicatedSupply.items.length) {
     try {
       const dailyReport=await fetchReportOrderDaily(sheets,SPREADSHEET_ID,
-        dedicatedSupply.items.map(x=>x.productId));
+        dedicatedSupply.items.map(x=>x.packId||x.productId));
       dedicatedSupply.reportOrderDaily=enrichDedicatedReport(dedicatedSupply.items,dailyReport);
+      // Only yesterday or older dates may be committed into history.
+      const updated = await syncHistory(sheets,DEDICATED_SUPPLY_SPREADSHEET_ID,
+        dsHistory,dailyReport,dedicatedSupply.items,dedicatedSupply.impressionSnapshotDate);
+      dedicatedSupply.daily=mapDaily(updated.raw,dedicatedSupply.items.map(x=>x.productId));
+      dedicatedSupply.historySync={status:'ok',tab:updated.title,
+        appendedRows:updated.added,asOf:dedicatedSupply.impressionSnapshotDate,
+        issues:updated.quality};
+      console.log('  Dedicated history: '+updated.added+' new rows appended to '+updated.title+
+        '; '+dedicatedSupply.daily.rows.length+' historical rows in dashboard');
       console.log('  Dedicated daily report: '+dailyReport.dates.length+' dates, '+
         dailyReport.rows.length+' matching pack/date/vendor rows');
     } catch(error) {
@@ -1368,6 +1371,7 @@ async function main() {
         source:'All_Done / ReportOrderDaily',
       };
       console.warn('  Dedicated ReportOrderDaily unavailable — '+dedicatedSupply.reportOrderDaily.sourceError);
+      throw error; // Prevent publication of stale history on failed sync
     }
   } else {
     dedicatedSupply.reportOrderDaily={status:'missing',dates:[],latest:null,byDate:[],issues:[]};
