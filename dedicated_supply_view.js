@@ -140,6 +140,39 @@ function drawDedicatedSupplyWasteChart(){
   });
 }
 
+
+function dsSlotsSum(items,slots){
+  if(!items.length||!Array.isArray(slots)||!slots.length||items.some(x=>x.impressionsYesterday==null||!Array.isArray(x.impressionBySlot)||x.impressionBySlot.length!==slots.length))return null;
+  const result=new Array(slots.length).fill(0);
+  for(const item of items)for(let i=0;i<slots.length;i++){
+    const n=Number(item.impressionBySlot[i]);if(!Number.isFinite(n)||n<0)return null;result[i]+=n;
+  }
+  return result;
+}
+function dsExposure(items,slots){
+  if(!items.length||items.some(x=>x.impressionsYesterday==null))return null;
+  const values=dsSlotsSum(items,slots);
+  if(values){
+    const hits=values.map((v,i)=>v>0?i:-1).filter(i=>i>=0);
+    if(!hits.length)return null;
+    const last=String(slots[hits.at(-1)]).split(':').map(Number);
+    const m=last[0]*60+last[1]+30;
+    return {firstSeenBucket:slots[hits[0]],lastBucketEnd:String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0'),observedBuckets:hits.length};
+  }
+  const spans=items.map(x=>x.observedExposure).filter(x=>x&&x.firstSeenBucket&&x.lastBucketEnd);
+  return spans.length?{firstSeenBucket:spans.map(x=>x.firstSeenBucket).sort()[0],
+    lastBucketEnd:spans.map(x=>x.lastBucketEnd).sort().at(-1),observedBuckets:null}:null;
+}
+function dsTimeWindow(exposure,count){
+  return count==null?'—':exposure?exposure.firstSeenBucket+' – '+(exposure.lastBucketEnd||'—'):Number(count)===0?'None':'—';
+}
+function dsTimeSlotCount(exposure,count){
+  return count==null?'—':exposure?(exposure.observedBuckets==null?'—':dsNum(exposure.observedBuckets)):Number(count)===0?'0':'—';
+}
+function dsSlotTooltip(item,slots){
+  if(!Array.isArray(item?.impressionBySlot)||item.impressionBySlot.length!==slots.length)return 'Detailed impression slots require next data refresh';
+  return item.impressionBySlot.map((n,i)=>Number(n)>0?slots[i]+': '+dsNum(n):null).filter(Boolean).join(' | ')||'No impressions observed';
+}
 function renderDedicatedSupply(){
   const ds=DATA.dedicatedSupply;
   if(!ds)return '<div class="empty-state">Refresh the encrypted dashboard data to activate Dedicated Supply.</div>';
@@ -171,8 +204,10 @@ function renderDedicatedSupply(){
   const impressionDate=ds.impressionSnapshotDate||null;
   const singleDate=date!=='all'?selectedDate:null;
   const impressionAligned=!!singleDate&&singleDate===impressionDate;
+  const impressionSlots=Array.isArray(ds.impressionSlots)?ds.impressionSlots:[];
   const impressions=impressionAligned&&scopedItems.length&&scopedItems.every(x=>x.impressionsYesterday!==null)
     ?scopedItems.reduce((a,x)=>a+x.impressionsYesterday,0):null;
+  const overallExposure=impressionAligned?dsExposure(scopedItems,impressionSlots):null;
   const conversion=impressions!==null&&orders!==null?dsPct(orders,impressions):'—';
   const stock=scopedItems.length&&scopedItems.every(x=>x.dailyStock!==null)
     ?scopedItems.reduce((a,x)=>a+x.dailyStock,0):null;
@@ -186,6 +221,8 @@ function renderDedicatedSupply(){
     return {...r,
       vendorName:item?.vendorName||'—',title:item?.title||'—',rate:item?.rate??null,
       impressions:imp,conversion:imp!==null?dsPct(r.orders,imp):'—',
+       impressionExposure:imp!==null?(item?.observedExposure||null):null,
+       impressionTooltip:imp!==null?dsSlotTooltip(item,impressionSlots):'No dated impression snapshot',
       mtdOrders:item?.mtdOrders??null,mtdSold:item?.mtdSold??null,
     };
   });
@@ -197,6 +234,7 @@ function renderDedicatedSupply(){
     g.mtdSold=vendorItems.length&&vendorItems.every(x=>x.mtdSold!==null)
       ?vendorItems.reduce((a,x)=>a+x.mtdSold,0):null;
     g.avgRate=dsRateBreakdown(vendorItems).avg;
+    g.impressionExposure=impressionAligned?dsExposure(vendorItems,impressionSlots):null;
   }
   const rawQuality=(report.issues||[]);
   let html='<div class="section-title" style="margin:0 0 14px">Dedicated Supply</div>'+
@@ -232,6 +270,8 @@ function renderDedicatedSupply(){
     dsMetric('Orders',dsNum(orders))+
     dsMetric('Sold',dsNum(sold))+
     dsMetric('Impressions',dsNum(impressions))+
+    dsMetric('Impression window',dsEscape(dsTimeWindow(overallExposure,impressions)),'First to last impression bucket')+
+    dsMetric('30m impression slots',dsTimeSlotCount(overallExposure,impressions),'Not continuous online time')+
     dsMetric('Conversion',conversion)+
     dsMetric('Estimated waste',dsNum(waste))+
     '</div>';
@@ -251,11 +291,13 @@ function renderDedicatedSupply(){
   // Vendor breakdown — one compact table, matching the current period.
   html+='<div class="section-title" style="margin-top:20px">By vendor</div>'+
     '<div class="table-wrap" style="max-height:370px"><table><thead><tr>'+
-    '<th>Vendor</th><th>Packs</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Conversion</th>'+
+    '<th>Vendor</th><th>Packs</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Observed window</th><th>30m slots</th><th>Conversion</th>'+
     '<th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Avg rating</th></tr></thead><tbody>'+
     groups.map(g=>'<tr><td>'+dsEscape(g.vendorName)+'</td><td>'+dsNum(g.packs.size)+'</td>'+
       '<td>'+dsNum(g.orders)+'</td><td>'+dsNum(g.sold)+'</td>'+
-      '<td>'+dsNum(g.impressionKnown?g.impressions:null)+'</td>'+
+      '<td>'+dsNum(g.impressionKnown?g.impressions:null)+'</td>'+ 
+      '<td>'+dsEscape(dsTimeWindow(g.impressionExposure,g.impressionKnown?g.impressions:null))+'</td>'+ 
+      '<td>'+dsTimeSlotCount(g.impressionExposure,g.impressionKnown?g.impressions:null)+'</td>'+
       '<td>'+dsPct(g.impressionKnown?g.orders:null,g.impressionKnown?g.impressions:null)+'</td>'+
       '<td>'+dsNum(g.unknownWaste?null:g.waste)+'</td><td>'+dsNum(g.mtdOrders)+'</td>'+
       '<td>'+dsNum(g.mtdSold)+'</td><td>'+(g.avgRate===null?'—':g.avgRate.toFixed(2))+'</td></tr>').join('')+
@@ -264,13 +306,16 @@ function renderDedicatedSupply(){
   html+='<div class="section-title" style="margin-top:20px">Product × day</div>'+
     '<div class="filter-bar" style="margin-bottom:10px"><input id="dsSearch" class="search-box" value="'+escapeAttr(dsSearchText)+'" placeholder="Search pack, product, vendor…" style="max-width:320px"></div>'+
     '<div class="table-wrap" style="max-height:570px"><table><thead><tr>'+
-    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Conversion</th><th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Rating</th>'+
+    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Observed window</th><th>30m slots</th><th>Conversion</th><th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Rating</th>'+
     '</tr></thead><tbody id="dsProductRows">'+
     selectedRows.slice().sort((a,b)=>b.date.localeCompare(a.date)||b.orders-a.orders)
       .map(r=>'<tr data-search="'+escapeAttr((r.date+' '+r.packId+' '+r.title+' '+r.vendorName).toLowerCase())+'">'+
         '<td>'+dsEscape(r.date)+'</td><td>'+dsEscape(r.title)+' <span class="dim">#'+dsEscape(r.packId)+'</span></td>'+
         '<td>'+dsEscape(r.vendorName)+'</td><td>'+dsNum(r.orders)+'</td><td>'+dsNum(r.sold)+'</td>'+
-        '<td>'+dsNum(r.impressions)+'</td><td>'+dsEscape(r.conversion)+'</td><td>'+dsNum(r.waste)+'</td>'+
+        '<td>'+dsNum(r.impressions)+'</td>'+ 
+        '<td title="'+escapeAttr(r.impressionTooltip)+'">'+dsEscape(dsTimeWindow(r.impressionExposure,r.impressions))+'</td>'+ 
+        '<td>'+dsTimeSlotCount(r.impressionExposure,r.impressions)+'</td>'+ 
+        '<td>'+dsEscape(r.conversion)+'</td><td>'+dsNum(r.waste)+'</td>'+
         '<td>'+dsNum(r.mtdOrders)+'</td><td>'+dsNum(r.mtdSold)+'</td>'+
         '<td>'+(r.rate===null?'—':Number(r.rate).toFixed(2))+'</td></tr>').join('')+
     '</tbody></table></div>';
@@ -290,7 +335,7 @@ function renderDedicatedSupply(){
         '<div style="font-size:12px;margin-top:5px">'+dsNum(count)+'</div>'+
         '<div class="dim" style="font-size:10px;white-space:nowrap">'+dsEscape(k)+'</div></div>';}).join('')+
     '</div></div></div>';
-  html+='<div class="section-note" style="margin-top:12px">Waste: 0 when Orders=0; otherwise max(0, DailyStock−Sold). Operational estimate, not audited spoilage. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; avoid comparing non-matching periods.</div>';
+  html+='<div class="section-note" style="margin-top:12px">Waste: 0 when Orders=0; otherwise max(0, DailyStock−Sold). Operational estimate, not audited spoilage. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; observed time buckets are not continuous availability. Avoid comparing non-matching periods.</div>';
   return html;
 }
 document.getElementById('root').addEventListener('change',e=>{
