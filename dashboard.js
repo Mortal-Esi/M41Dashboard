@@ -648,7 +648,7 @@ function renderOverview(){
             <td style="font-family:var(--mono)">${fmt(r.m41Orders)}</td>
             <td style="font-family:var(--mono); color:var(--purple)">${r.platformOrders?shareToPct(r.share):'<span class="dim">—</span>'}</td>
             <td style="font-family:var(--mono); color:var(--seg-b)">${r.areaM4OShare!==undefined?shareToPct(r.areaM4OShare):'<span class="dim">—</span>'}</td>
-            <td style="font-family:var(--mono)">${(tcByArea[r.area] && tcByArea[r.area].rate!==null ? shareToPct(tcByArea[r.area].rate) : '—') : '<span class="dim">—</span>'}</td>
+            <td style="font-family:var(--mono)">${tcByArea[r.area] && tcByArea[r.area].rate!==null ? shareToPct(tcByArea[r.area].rate) : '<span class="dim">—</span>'}</td>
             <td style="font-family:var(--mono)">${r.cpo?tomanCompact(cpoSummaryMode ? r.cpo.estimatedTotalCost : r.cpo.totalBudget):'<span class="dim">—</span>'}</td>
             <td style="font-family:var(--mono); color:var(--accent)">${r.cpo&&r.cpo.cpo!==null?tomanCompact(r.cpo.cpo):'<span class="dim">—</span>'}</td>
             <td>${overviewStatusBadge(r.status)}</td>
@@ -1460,6 +1460,60 @@ function renderOrderShare(){
       ${overall.ordersPerOrderedVendor !== undefined ? `<div class="stat-card"><div class="label">Orders / Ordered Vendor (O/V)</div><div class="value small">${overall.ordersPerOrderedVendor.toFixed(1)}</div><div class="sub">${fmt(overall.orderedVendorCount)} vendors placed at least 1 order</div></div>` : ''}
     </div>
     ${overall.allCitiesShare === undefined ? '<div class="section-note">"Order Share (M4O/All Cities)" and O/V are only available for the unfiltered (All) Vendor Type view.</div>' : ''}
+    ${DATA.m41Engagement?.month ? `<div class="section-note">M41 Eng: ${escapeHtml(DATA.m41Engagement.month)} monthly snapshot. Highly Engaged is defined by the source; legacy Moderate/Low/No Order segments and vendor-level thresholds are unavailable.</div>` : ''}
+    <div class="section-title">Ordered vs. Unordered</div>
+    <div class="stat-row">
+      <div class="stat-card seg-a"><div class="label">Vendors Ordered</div><div class="value small">${fmt(orderedV.ordered)}<span class="pct-tag">${pct1(orderedV.ordered_pct)}</span></div></div>
+      <div class="stat-card"><div class="label">Vendors Unordered</div><div class="value small">${fmt(orderedV.unordered)}<span class="pct-tag">${pct1(orderedV.unordered_pct)}</span></div></div>
+      <div class="stat-card seg-a"><div class="label">Packs Ordered</div><div class="value small">${fmt(orderedP.ordered)}<span class="pct-tag">${pct1(orderedP.ordered_pct)}</span></div></div>
+      <div class="stat-card"><div class="label">Packs Unordered</div><div class="value small">${fmt(orderedP.unordered)}<span class="pct-tag">${pct1(orderedP.unordered_pct)}</span></div></div>
+    </div>
+    <div class="section-note">A pack is "ordered" if its vendor received at least one Meal4One order in the selected window. (Ordered/Unordered totals are not affected by the Vendor Type filter.)</div>
+    ${os.byVendorType ? `
+    <div class="section-title">M4O Orders by Vendor Type</div>
+    <div class="section-note">Source: the main data sheet's per-vendor order columns, which cover every vendor type — unlike the Order sheet above (Restaurant only), which is why the rest of this tab has no Cafe/Juice/Non-Food breakdown. There's no platform order total for these types here, so only M4O order counts are shown, not a market-share %.</div>
+    <div class="table-wrap" style="margin-bottom:22px">
+      <table>
+        <thead><tr><th>Vendor Type</th><th>Vendors</th><th>Ordered Vendors (MTD)</th><th>M4O Orders (Yesterday)</th><th>M4O Orders (MTD)</th></tr></thead>
+        <tbody>
+          ${['Restaurant','Cafe','Juice','Non-Food'].filter(t => os.byVendorType[t]).map(t => {
+            const v = os.byVendorType[t];
+            return `<tr>
+            <td>${escapeHtml(t)}</td>
+            <td style="font-family:var(--mono)">${fmt(v.vendorCount)}</td>
+            <td style="font-family:var(--mono)">${fmt(v.orderedVendorCount)}</td>
+            <td style="font-family:var(--mono)">${fmt(v.ordersYesterday)}</td>
+            <td style="font-family:var(--mono); font-weight:600">${fmt(v.ordersMtd)}</td>
+          </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>` : ''}
+    <div class="chart-row">
+      <div class="chart-box"><h3>M4O Orders by City</h3><canvas id="m41ByCityChart"></canvas></div>
+      <div class="chart-box"><h3>Vendor Engagement, by City</h3><canvas id="shareByCityChart"></canvas></div>
+    </div>
+    <div class="section-title">Cities (${orderWindow === 'yesterday' ? 'Yesterday' : 'Month to Date'})</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>City</th><th>Vendors</th><th>M4O Orders</th><th>Platform Orders (M4O vendors)</th><th>O/V</th><th>Order Share (M4O Cities)</th><th>Vendor Engagement</th></tr></thead>
+        <tbody>
+          ${cities.map(([city,v,vendorCount]) => {
+            const cdata = os.byCity[city];
+            const win = orderWindow === 'yesterday' ? cdata.yesterday : cdata.mtd;
+            return `<tr class="clickable" data-action="os-city" data-city="${escapeAttr(city)}">
+            <td>${escapeHtml(city)}</td>
+            <td>${fmt(vendorCount)}</td>
+            <td style="font-family:var(--mono)">${fmt(v.m41Orders)}</td>
+            <td style="font-family:var(--mono)">${fmt(v.platformOrders)}</td>
+            <td style="font-family:var(--mono)">${win.ordersPerOrderedVendor !== undefined ? win.ordersPerOrderedVendor.toFixed(1) : '—'}</td>
+            <td style="font-family:var(--mono); color:var(--seg-b)">${win.m4oCitiesShare !== null && win.m4oCitiesShare !== undefined ? shareToPct(win.m4oCitiesShare) : '<span class="dim">—</span>'}</td>
+            <td style="font-family:var(--mono); color:var(--accent); font-weight:600">${v.platformOrders ? shareToPct(v.m41Orders/v.platformOrders) : '—'}</td>
+          </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
     ${DATA.m41Engagement?.month ? `<div class="section-note">M41 Eng: ${escapeHtml(DATA.m41Engagement.month)} monthly snapshot. Highly Engaged is defined by the source; legacy Moderate/Low/No Order segments and vendor-level thresholds are unavailable.</div>` : ''}
     <div class="section-title">Ordered vs. Unordered</div>
     <div class="stat-row">
