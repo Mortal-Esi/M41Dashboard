@@ -69,7 +69,9 @@ function dsGroups(rows,itemsByKey) {
 // Build the complete calendar timeline, with null gaps for dates without valid stock.
 function dsWasteSeries(ds,items) {
   const cutoff=ds.impressionSnapshotDate||'9999-12-31';
-  const rows=(ds.daily?.rows||[]).filter(r=>r.date<=cutoff)
+  const allHistory=(ds.daily?.rows||[]).filter(r=>r.date<=cutoff);
+  const projectStart=allHistory.map(r=>r.date).sort()[0]||null;
+  const rows=allHistory
     .filter(r=>dsWasteVendorFilter==='all'||String(r.vendorId)===dsWasteVendorFilter)
     .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
   const grouped=new Map();
@@ -87,11 +89,11 @@ function dsWasteSeries(ds,items) {
       d.incomplete++;
     }
   }
-  const dates=[...grouped.keys()].sort();
-  if(!dates.length)return {rows:[],validDays:0,totalDays:0,start:null,end:cutoff};
-  // Avoid synthesizing zero waste for days with no historical observation.
+  if(!projectStart)return {rows:[],validDays:0,totalDays:0,start:null,end:cutoff};
+  // All filtered views retain the project's first recorded date on the x-axis.
+  // Do not synthesize zero waste for days without historical observations.
   const result=[];
-  for(let day=new Date(dates[0]+'T00:00:00Z');day.toISOString().slice(0,10)<=cutoff;
+  for(let day=new Date(projectStart+'T00:00:00Z');day.toISOString().slice(0,10)<=cutoff;
       day.setUTCDate(day.getUTCDate()+1)) {
     const date=day.toISOString().slice(0,10);
     const d=grouped.get(date);
@@ -102,7 +104,7 @@ function dsWasteSeries(ds,items) {
     if(result.length>3650)break;
   }
   return {rows:result,validDays:result.filter(x=>x.pct!==null).length,
-    totalDays:result.length,start:dates[0],end:cutoff};
+    totalDays:result.length,start:projectStart,end:cutoff};
 }
 function drawDedicatedSupplyWasteChart(){
   const canvas=document.getElementById('dsWasteTrend');
@@ -211,7 +213,7 @@ function renderDedicatedSupply(){
   if(dsWasteItemFilter!=='all'&&!eligibleItems.some(x=>String(x.productId)===dsWasteItemFilter))
     dsWasteItemFilter='all';
   const wasteSeries=dsWasteSeries(ds,items);
-  html+='<div class="section-title" style="margin-top:20px">Daily waste rate · since project start</div>'+
+  html+='<div class="section-title" style="margin-top:20px">Daily waste rate · since first recorded day</div>'+
     '<div class="filter-bar" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">'+
       dsCombo('dsWasteVendorFilter','Brand',[['all','All brands'],...vendors],dsWasteVendorFilter)+
       dsCombo('dsWasteItemFilter','Item',itemOptions,dsWasteItemFilter)+
