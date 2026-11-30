@@ -26,7 +26,7 @@ const { google } = require('googleapis');
 const { buildCoverageHistory, buildLeadsModule, readDailyJiraFile } = require('./history_modules');
 const { buildCpoSummary } = require('./cpo_summary');
 const { buildDedicatedSupply, mapDaily } = require('./dedicated_supply');
-const { loadHistory, syncHistory } = require('./dedicated_history_sync');
+const { loadHistory, syncHistory, dateOf, cols } = require('./dedicated_history_sync');
 const { parseReportOrderDaily, enrichDedicatedReport } = require('./dedicated_order_daily');
 
 // ============================================================
@@ -138,6 +138,54 @@ async function fetchReportOrderDaily(sheets, spreadsheetId, packIds) {
   }), 'ReportOrderDaily');
   const blocks=(res.data.valueRanges||[]).map(x=>x.values||[]);
   return parseReportOrderDaily(blocks,packIds);
+}
+
+// Preserve the narrow initial read for ~41K report rows, then hydrate only
+// Dedicated pack/day rows with ALL currently published ReportOrderDaily fields.
+// These original values are copied into the Dedicated history ledger verbatim,
+// except for typed numeric / boolean fields and mapped legacy column names.
+async function hydrateDedicatedReportDetail(sheets, spreadsheetId, report, earliestHistoryDate, yesterday) {
+  const tab="'"+SHEET_NAMES.reportOrderDaily.replace(/'/g,"''")+"'";
+  const head=await withSheetQuotaRetry(()=>sheets.spreadsheets.values.get({
+    spreadsheetId,range:tab+'!A1:AZ1',valueRenderOption:'FORMATTED_VALUE'
+  }),'ReportOrderDaily full-detail headers');
+  const headers=(head.data.values?.[0]||[]).map(v=>String(v||'').trim());
+  const required={OrderDate:0,PackID:1,VendorID:5,TotalPackOrders:14,TotalPackSold:15};
+  for(const [key,index] of Object.entries(required))
+    if(headers[index]!==key)throw Error('ReportOrderDaily schema mismatch at '+key+'; cannot copy full details');
+  if(headers.some(h=>!h))throw Error('ReportOrderDaily has an empty header within its used columns');
+  report.fields=headers;
+  const colName=n=>{let t='';for(let k=n+1;k;k=Math.floor((k-1)/26))t=String.fromCharCode(65+(k-1)%26)+t;return t;};
+  const endCol=colName(headers.length-1);
+  // History is append-only; only fetch full fields for observed product-days
+  // after the earliest recorded Dedicated date, never unrelated vendor data.
+  const candidates=report.rows.filter(r=>r.sourceRow&&r.date<=yesterday&&
+    (!earliestHistoryDate||r.date>=earliestHistoryDate));
+  const chunkSize=90;
+  for(let i=0;i<candidates.length;i+=chunkSize){
+    const group=candidates.slice(i,i+chunkSize);
+    const ranges=group.map(r=>tab+'!A'+r.sourceRow+':'+endCol+r.sourceRow);
+    const res=await withSheetQuotaRetry(()=>sheets.spreadsheets.values.batchGet({
+      spreadsheetId,ranges,valueRenderOption:'FORMATTED_VALUE'
+    }), 'ReportOrderDaily full-detail batch '+(1+Math.floor(i/chunkSize)));
+    const blocks=res.data.valueRanges||[];
+    if(blocks.length!==group.length)
+      throw Error('ReportOrderDaily detail ranges incomplete ('+blocks.length+'/'+group.length+')');
+    for(let j=0;j<group.length;j++){
+      const entry=group[j],values=blocks[j]?.values?.[0]||[];
+      const details=Object.fromEntries(headers.map((key,k)=>[key,values[k]===undefined?'':values[k]]));
+      if(String(details.OrderDate).trim()!==entry.date||
+         String(details.PackID).trim()!==entry.packId||
+         String(details.VendorID).trim()!==entry.vendorId||
+         Number(details.TotalPackOrders)!==entry.orders||
+         Number(details.TotalPackSold)!==entry.sold)
+        throw Error('ReportOrderDaily changed during refresh at source row '+entry.sourceRow);
+      entry.details=details;
+    }
+  }
+  console.log('  Dedicated detail: '+headers.length+' source fields; '+
+    candidates.length+' relevant product-days fully fetched');
+  return report;
 }
 
 // ============================================================
@@ -1352,6 +1400,11 @@ async function main() {
     try {
       const dailyReport=await fetchReportOrderDaily(sheets,SPREADSHEET_ID,
         dedicatedSupply.items.map(x=>x.packId||x.productId));
+      const historyCols=cols(dsHistory.grid[0]||[]);
+      const historyDates=dsHistory.grid.slice(1)
+        .map(r=>dateOf(r[historyCols.date])).filter(Boolean).sort();
+      await hydrateDedicatedReportDetail(sheets,SPREADSHEET_ID,dailyReport,
+        historyDates[0]||null,dedicatedSupply.impressionSnapshotDate);
       dedicatedSupply.reportOrderDaily=enrichDedicatedReport(dedicatedSupply.items,dailyReport);
       // Only yesterday or older dates may be committed into history.
       const updated = await syncHistory(sheets,DEDICATED_SUPPLY_SPREADSHEET_ID,
