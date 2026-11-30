@@ -540,7 +540,7 @@ function renderOverview(){
 
     return `
       ${breadcrumb(['All Cities'])}
-      <div class="section-note">A cross-module summary — vendors, packs, rating, order share, Top Critical engagement, budget and coverage together, per city and Marketing Area. Budget and CPO exclude Kitchen vendors (numerator and denominator), matching the CPO Budget tab.${cpoSummaryMode ? ' Costs are estimates from rounded CPO × orders, and no Marketing Area breakdown exists in the CPO source.' : ''}${!filtered ? '' : ' Budget, CPO, Coverage and Top Critical figures are never affected by the Vendor Type filter — their source data has no per-row Vendor Type.'}</div>
+      <div class="section-note">A cross-module summary — vendors, packs, rating, order share, M41 Eng monthly engagement, budget and coverage together, per city and Marketing Area. Budget and CPO exclude Kitchen vendors (numerator and denominator), matching the CPO Budget tab.${cpoSummaryMode ? ' Costs are estimates from rounded CPO × orders, and no Marketing Area breakdown exists in the CPO source.' : ''}${!filtered ? '' : ' Budget, CPO, Coverage and M41 Eng figures are never affected by the Vendor Type filter — their source data has no per-row Vendor Type.'}</div>
       <div class="flex-between">
         <div class="section-title" style="margin:0">Overview</div>
         <div class="toggle-group">
@@ -556,13 +556,13 @@ function renderOverview(){
         <div class="stat-card purple"><div class="label">Vendor Engagement</div><div class="value small">${shareToPct(overallShare)}</div></div>
         ${overallAreaShare !== undefined ? `<div class="stat-card seg-b"><div class="label">Order Share (M4O Cities)</div><div class="value small">${overallAreaShare!==null?shareToPct(overallAreaShare):'<span class="dim">—</span>'}</div></div>` : ''}
         ${overallAllCitiesShare !== undefined ? `<div class="stat-card"><div class="label">Order Share (All Cities)</div><div class="value small">${overallAllCitiesShare!==null?shareToPct(overallAllCitiesShare):'<span class="dim">—</span>'}</div></div>` : ''}
-        ${tc ? `<div class="stat-card"><div class="label">Top Critical Engagement</div><div class="value small">${shareToPct(tc.rate)}</div><div class="sub">${fmt(tc.numerator)} / ${fmt(tc.denominator)} ordered M4O (30 days)</div></div>` : ''}
+        ${tc ? `<div class="stat-card"><div class="label">Top Critical Highly Engaged (${escapeHtml(tc.month)})</div><div class="value small">${tc.rate===null?'—':shareToPct(tc.rate)}</div><div class="sub">${fmt(tc.numerator)} / ${fmt(tc.denominator)} highly engaged vendors</div></div>` : ''}
         ${totalBudget !== null ? `<div class="stat-card"><div class="label">${cpoCostTitle}</div><div class="value small">${tomanCompact(totalBudget)}</div></div>` : ''}
         ${overallCpo !== null ? `<div class="stat-card accent"><div class="label">CPO (Non-Kitchen)</div><div class="value small">${tomanCompact(overallCpo)}</div></div>` : ''}
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>City</th><th>Vendors</th><th>Packs</th><th>Avg Rate</th><th>M4O Orders</th><th>Vendor Engagement</th><th>Order Share (M4O Cities)</th><th>TC Engaged</th><th>${cpoCostTitle}</th><th>CPO (Non-Kitchen)</th><th>Coverage</th></tr></thead>
+          <thead><tr><th>City</th><th>Vendors</th><th>Packs</th><th>Avg Rate</th><th>M4O Orders</th><th>Vendor Engagement</th><th>Order Share (M4O Cities)</th><th>TC Highly Engaged (M41 Eng)</th><th>${cpoCostTitle}</th><th>CPO (Non-Kitchen)</th><th>Coverage</th></tr></thead>
           <tbody>
             ${rows.map(r => `<tr class="clickable" data-action="ov-city" data-city="${escapeAttr(r.city)}">
               <td>${escapeHtml(r.city)}</td>
@@ -572,7 +572,7 @@ function renderOverview(){
               <td style="font-family:var(--mono)">${fmt(r.m41Orders)}</td>
               <td style="font-family:var(--mono); color:var(--purple)">${r.platformOrders?shareToPct(r.share):'<span class="dim">—</span>'}</td>
               <td style="font-family:var(--mono); color:var(--seg-b)">${r.m4oCitiesShare!==undefined && r.m4oCitiesShare!==null?shareToPct(r.m4oCitiesShare):'<span class="dim">—</span>'}</td>
-              <td style="font-family:var(--mono)">${tcByCity[r.city] ? tcEngagedCell(tcByCity[r.city].total, tcByCity[r.city].noOrder) : '<span class="dim">—</span>'}</td>
+              <td style="font-family:var(--mono)">${tcByCity[r.city] ? (tcByCity[r.city].rate===null?'—':shareToPct(tcByCity[r.city].rate)) : '<span class="dim">—</span>'}</td>
               <td style="font-family:var(--mono)">${r.cpo?tomanCompact(cpoSummaryMode ? r.cpo.estimatedTotalCost : r.cpo.totalBudget):'<span class="dim">—</span>'}</td>
               <td style="font-family:var(--mono); color:var(--accent)">${r.cpo&&r.cpo.cpo!==null?tomanCompact(r.cpo.cpo):'<span class="dim">—</span>'}</td>
               <td>${overviewStatusBadge(r.status)}</td>
@@ -619,13 +619,12 @@ function renderOverview(){
     return { area, vendors, packs, avgRate, m41Orders, platformOrders, share, areaM4OShare, cpo: cpoArea, status };
   }).filter(r => r.vendors > 0 || r.packs > 0).sort((a,b)=> b.vendors - a.vendors);
 
-  const tcVendors = (DATA.topCriticalVendorsByCity && DATA.topCriticalVendorsByCity[city]) || [];
+  const tcVendors = [];
   const tcByArea = {};
-  tcVendors.forEach(v => {
-    const a = tcByArea[v.area] = tcByArea[v.area] || { total:0, noOrder:0 };
-    a.total++;
-    if(v.segment === 'No Order') a.noOrder++;
-  });
+  for (const groups of Object.values(DATA.m41Engagement?.byArea || {})) {
+    const tc = groups['Top Critical'];
+    if (tc?.area) tcByArea[tc.area] = tc;
+  }
 
   return `
     ${breadcrumb(['All Cities', city], ['ov-city-null'])}
@@ -639,7 +638,7 @@ function renderOverview(){
     ${cpoSummaryMode ? '<div class="section-note">Cost and CPO are only available at city level in the current CPO_Budget_MTD source. Area cells are intentionally unavailable.</div>' : ''}
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Area</th><th>Vendors</th><th>Packs</th><th>Avg Rate</th><th>M4O Orders</th><th>Vendor Engagement</th><th>M4O Share of Total Platform Orders (Area)</th><th>TC Engaged</th><th>${cpoCostTitle}</th><th>CPO (Non-Kitchen)</th><th>Coverage</th></tr></thead>
+        <thead><tr><th>Area</th><th>Vendors</th><th>Packs</th><th>Avg Rate</th><th>M4O Orders</th><th>Vendor Engagement</th><th>M4O Share of Total Platform Orders (Area)</th><th>TC Highly Engaged (M41 Eng)</th><th>${cpoCostTitle}</th><th>CPO (Non-Kitchen)</th><th>Coverage</th></tr></thead>
         <tbody>
           ${rows.map(r => `<tr>
             <td>${escapeHtml(r.area)}</td>
@@ -649,7 +648,7 @@ function renderOverview(){
             <td style="font-family:var(--mono)">${fmt(r.m41Orders)}</td>
             <td style="font-family:var(--mono); color:var(--purple)">${r.platformOrders?shareToPct(r.share):'<span class="dim">—</span>'}</td>
             <td style="font-family:var(--mono); color:var(--seg-b)">${r.areaM4OShare!==undefined?shareToPct(r.areaM4OShare):'<span class="dim">—</span>'}</td>
-            <td style="font-family:var(--mono)">${tcByArea[r.area] ? tcEngagedCell(tcByArea[r.area].total, tcByArea[r.area].noOrder) : '<span class="dim">—</span>'}</td>
+            <td style="font-family:var(--mono)">${(tcByArea[r.area] && tcByArea[r.area].rate!==null ? shareToPct(tcByArea[r.area].rate) : '—') : '<span class="dim">—</span>'}</td>
             <td style="font-family:var(--mono)">${r.cpo?tomanCompact(cpoSummaryMode ? r.cpo.estimatedTotalCost : r.cpo.totalBudget):'<span class="dim">—</span>'}</td>
             <td style="font-family:var(--mono); color:var(--accent)">${r.cpo&&r.cpo.cpo!==null?tomanCompact(r.cpo.cpo):'<span class="dim">—</span>'}</td>
             <td>${overviewStatusBadge(r.status)}</td>
@@ -1457,11 +1456,11 @@ function renderOrderShare(){
       <div class="stat-card accent"><div class="label">Vendor Engagement</div><div class="value">${shareToPct(overall.share)}</div><div class="sub">M4O orders ÷ all orders placed with M4O vendors</div></div>
       ${overall.m4oCitiesShare !== undefined ? `<div class="stat-card seg-b"><div class="label">Order Share (M4O Cities)</div><div class="value">${overall.m4oCitiesShare!==null?shareToPct(overall.m4oCitiesShare):'<span class="dim">—</span>'}</div><div class="sub">M4O orders ÷ all Restaurant orders in M4O's own cities</div></div>` : ''}
       ${overall.allCitiesShare !== undefined ? `<div class="stat-card purple"><div class="label">Order Share (All Cities)</div><div class="value">${overall.allCitiesShare!==null?shareToPct(overall.allCitiesShare):'<span class="dim">—</span>'}</div><div class="sub">M4O orders ÷ all Restaurant orders on Snapp Food, every city</div></div>` : ''}
-      ${tc ? `<div class="stat-card"><div class="label">Top Critical Engagement</div><div class="value">${shareToPct(tc.rate)}</div><div class="sub">${tc.numerator} / ${tc.denominator} TopCritical vendors ordered M4O</div></div>` : ''}
+      ${tc ? `<div class="stat-card"><div class="label">Top Critical Highly Engaged (${escapeHtml(tc.month)})</div><div class="value">${tc.rate===null?'—':shareToPct(tc.rate)}</div><div class="sub">${tc.numerator} / ${tc.denominator} highly engaged vendors</div></div>` : ''}
       ${overall.ordersPerOrderedVendor !== undefined ? `<div class="stat-card"><div class="label">Orders / Ordered Vendor (O/V)</div><div class="value small">${overall.ordersPerOrderedVendor.toFixed(1)}</div><div class="sub">${fmt(overall.orderedVendorCount)} vendors placed at least 1 order</div></div>` : ''}
     </div>
     ${overall.allCitiesShare === undefined ? '<div class="section-note">"Order Share (M4O/All Cities)" and O/V are only available for the unfiltered (All) Vendor Type view.</div>' : ''}
-    ${tc && tc.bySegment ? `<div class="section-note">Top Critical breakdown: ${fmt(tc.bySegment['Highly Engaged']||0)} Highly Engaged, ${fmt(tc.bySegment['Moderate Engaged']||0)} Moderate, ${fmt(tc.bySegment['Low Engaged']||0)} Low, ${fmt(tc.bySegment['No Order']||0)} No Order.</div>` : ''}
+    ${DATA.m41Engagement?.month ? `<div class="section-note">M41 Eng: ${escapeHtml(DATA.m41Engagement.month)} monthly snapshot. Highly Engaged is defined by the source; legacy Moderate/Low/No Order segments and vendor-level thresholds are unavailable.</div>` : ''}
     <div class="section-title">Ordered vs. Unordered</div>
     <div class="stat-row">
       <div class="stat-card seg-a"><div class="label">Vendors Ordered</div><div class="value small">${fmt(orderedV.ordered)}<span class="pct-tag">${pct1(orderedV.ordered_pct)}</span></div></div>
@@ -1515,25 +1514,16 @@ function renderOrderShare(){
         </tbody>
       </table>
     </div>
-    ${DATA.topCriticalEngagementByCity ? `
-    <div class="section-title">Top Critical Engagement by City</div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>City</th><th>Total TC</th><th>Highly Engaged</th><th>Moderate</th><th>Low</th><th>No Order</th><th>Engagement Rate</th><th>Highly Engaged %</th></tr></thead>
-        <tbody>
-          ${Object.entries(DATA.topCriticalEngagementByCity).sort((a,b)=>b[1].total-a[1].total).map(([city,v]) => `<tr>
-            <td>${escapeHtml(city)}</td>
-            <td style="font-family:var(--mono)">${fmt(v.total)}</td>
-            <td style="font-family:var(--mono); color:var(--seg-a)">${fmt(v.highlyEngaged)}</td>
-            <td style="font-family:var(--mono)">${fmt(v.moderateEngaged)}</td>
-            <td style="font-family:var(--mono)">${fmt(v.lowEngaged)}</td>
-            <td style="font-family:var(--mono); color:var(--text-faint)">${fmt(v.noOrder)}</td>
-            <td style="font-family:var(--mono); color:var(--accent); font-weight:600">${pct1(v.total ? (v.total - v.noOrder)/v.total*100 : 0)}</td>
-            <td style="font-family:var(--mono); color:var(--seg-a)">${pct1(v.total ? v.highlyEngaged/v.total*100 : 0)}</td>
-          </tr>`).join('')}
-        </tbody>
-      </table>
-    </div>` : ''}`;
+    ${DATA.m41Engagement?.month ? `
+    <div class="section-title">M41 Eng by City — ${escapeHtml(DATA.m41Engagement.month)}</div>
+    <div class="section-note">Monthly source-defined Highly Order Engaged vendor rate; Secure Order Share = Secure M41 Orders / Total M41 Orders. This is not the previous 30-day engagement segmentation.</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>City</th><th>Group</th><th>Vendors</th><th>Highly Engaged</th><th>Highly Engaged Rate</th><th>M41 Orders</th><th>Secure Orders</th><th>Secure Share</th></tr></thead>
+      <tbody>${Object.entries(DATA.m41Engagement.byCity).flatMap(([city,groups])=>Object.values(groups).map(v=>`
+        <tr><td>${escapeHtml(city)}</td><td>${escapeHtml(v.group)}</td><td>${fmt(v.total)}</td><td>${fmt(v.highly)}</td>
+        <td>${v.rate===null?'—':shareToPct(v.rate)}</td><td>${fmt(v.m41Orders)}</td><td>${fmt(v.secureOrders)}</td>
+        <td>${v.secureShare===null?'—':shareToPct(v.secureShare)}</td></tr>`)).join('')}</tbody>
+    </table></div>` : ''}`;
 }
 
 function renderOrderShareCityDrill(city){
