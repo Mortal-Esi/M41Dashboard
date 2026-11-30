@@ -44,7 +44,7 @@ function parseReportOrderDaily(values, expectedPackIds) {
     }
     const key=date+'|'+packId+'|'+vendorId;
     if(byKey.has(key)){duplicates++;errors.push('Duplicate date/pack/vendor at report row '+(index+1));continue;}
-    byKey.set(key,{date,packId,vendorId,orders,sold});
+    byKey.set(key,{date,packId,vendorId,orders,sold,sourceRow:index+1});
   }
   return {
     status:errors.length?'quality_warning':'ok',
