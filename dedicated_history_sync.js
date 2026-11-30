@@ -116,22 +116,31 @@ async function loadHistory(sheets,spreadsheetId,tabs,configured='') {
   const title=identify(candidates,headerGrids,configured);
   const values=await sheets.spreadsheets.values.get({
     spreadsheetId,range:quoteTab(title),valueRenderOption:'FORMATTED_VALUE'});
-  return {title,grid:values.data.values||[]};
+  const properties=tabs.find(t=>t.title===title);
+  return {title,grid:values.data.values||[],sheetId:properties?.sheetId,columnCount:properties?.gridProperties?.columnCount||0};
 }
 async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday) {
   const plan=planAppend(history.grid,report,items,yesterday);
   const tab=quoteTab(history.title);
+  // Sheets values.update cannot write beyond a sheet's grid dimensions.
+  if(history.columnCount>0&&plan.header.length>history.columnCount){
+    await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests:[{
+      updateSheetProperties:{properties:{
+        sheetId:history.sheetId,gridProperties:{columnCount:plan.header.length}
+      },fields:'gridProperties.columnCount'}
+    }]}});
+  }
+  const colName=n=>{let t='';for(let k=n+1;k;k=Math.floor((k-1)/26))t=String.fromCharCode(65+(k-1)%26)+t;return t;};
   if(plan.header.length>plan.originalWidth){
     const newHeader=plan.header.slice(plan.originalWidth);
     // Header extension is non-destructive. Empty previous columns remain untouched.
-    const colName=n=>{let t='';for(let k=n+1;k;k=Math.floor((k-1)/26))t=String.fromCharCode(65+(k-1)%26)+t;return t;};
     const left=colName(plan.originalWidth),right=colName(plan.header.length-1);
     await sheets.spreadsheets.values.update({
       spreadsheetId,range:tab+'!'+left+'1:'+right+'1',
       valueInputOption:'RAW',requestBody:{values:[newHeader]}});
   }
   if(plan.additions.length)await sheets.spreadsheets.values.append({
-    spreadsheetId,range:tab+'!A:'+String.fromCharCode(65+Math.min(25,plan.header.length-1)),
+    spreadsheetId,range:tab+'!A:'+colName(plan.header.length-1),
     valueInputOption:'RAW',insertDataOption:'INSERT_ROWS',
     requestBody:{values:plan.additions}});
   // Always re-read to ensure the encrypted dashboard uses the same committed ledger.
