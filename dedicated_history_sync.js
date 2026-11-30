@@ -19,6 +19,8 @@ const aliases={
   id:['ProductID','Product ID','PackID','Pack ID','ItemID','Item ID','شناسه محصول','آیدی محصول'],
   vendor:['VendorID','Vendor ID','RestaurantID','Restaurant ID'],
   orders:['Orders','TotalPackOrders','OrderQty','ReportOrders','PO'],
+  packName:['PackName','ProductName','ItemName','full_title'],
+  vendorName:['VendorName','VendorTitle','Vendor','RestaurantName'],
   sold:['SoldQty','TotalPackSold','Sold','Sales','SoldQuantity','PS','فروش'],
   waste:['WasteQty','Waste','WastedQty','WasteQuantity','ویست'],
   stock:['StockQty','DailyStock','TotalStock','AvailableStock','Stock','استاک'],
@@ -64,7 +66,8 @@ function planAppend(grid, report, items, yesterday) {
     if(!mappingById.has(target))mappingById.set(target,new Set());
     mappingById.get(target).add(vid);
   }
-  const existing=new Set();
+  const existing=new Set(), latestByItem=new Map();
+  let latestHistoryDate='';
   for(let i=1;i<grid.length;i++){
     const row=grid[i]||[];
     if(!row.some(x=>val(x)))continue;
@@ -73,9 +76,15 @@ function planAppend(grid, report, items, yesterday) {
     if(!date||!product)throw Error('Invalid date/product in Dedicated historical row '+(i+1)+'; not safe to deduplicate');
     const vendors=mappingById.get(product);
     const vid=c.vendor>=0?id(row[c.vendor]):'';
+    const resolvedVid=vid||(vendors?.size===1?[...vendors][0]:'');
     if(vid)existing.add(date+'|'+product+'|'+vid);
-    else if(vendors?.size===1)existing.add(date+'|'+product+'|'+[...vendors][0]);
+    else if(resolvedVid)existing.add(date+'|'+product+'|'+resolvedVid);
     else existing.add(date+'|'+product+'|*');
+    if(date>latestHistoryDate)latestHistoryDate=date;
+    if(resolvedVid){
+      const itemKey=product+'|'+resolvedVid;
+      if(date>(latestByItem.get(itemKey)||''))latestByItem.set(itemKey,date);
+    }
   }
   const sorted=(report.rows||[]).filter(x=>x.date<=yesterday).sort((a,b)=>a.date.localeCompare(b.date)||a.packId.localeCompare(b.packId)||a.vendorId.localeCompare(b.vendorId));
   const additions=[],quality=[];
@@ -84,6 +93,10 @@ function planAppend(grid, report, items, yesterday) {
     if(!item)continue;
     const product=id(item.productId),vid=id(item.vendorId);
     const key=row.date+'|'+product+'|'+vid;
+    // This job extends the recorded history; it must not fabricate a
+    // pre-launch period or backfill older, non-dedicated sales.
+    const baseline=latestByItem.get(product+'|'+vid)||latestHistoryDate;
+    if(baseline&&row.date<=baseline)continue;
     if(existing.has(key)||existing.has(row.date+'|'+product+'|*'))continue;
     if(c.vendor<0&&(mappingById.get(product)?.size||0)>1)
       throw Error('Historical ledger lacks VendorID but ProductID maps to multiple vendors: '+product);
@@ -95,9 +108,13 @@ function planAppend(grid, report, items, yesterday) {
     if(orders>0&&capacity!==null&&sold>capacity)quality.push(key+' sold exceeds current stock setting; waste unavailable');
     const waste=credibleStock!==null?credibleStock-sold:null;
     const cells=Array(header.length).fill('');
-    cells[c.date]=row.date;
+    // Match the existing historical ledger's date text (M/D/YYYY).
+    const [yyyy,mm,dd]=row.date.split('-');
+    cells[c.date]=Number(mm)+'/'+Number(dd)+'/'+yyyy;
     cells[c.id]=product;
     if(c.vendor>=0)cells[c.vendor]=vid;
+    if(c.packName>=0)cells[c.packName]=val(item.title);
+    if(c.vendorName>=0)cells[c.vendorName]=val(item.vendorName);
     cells[c.orders]=orders;
     cells[c.sold]=sold;
     cells[c.waste]=waste===null?'':waste;
