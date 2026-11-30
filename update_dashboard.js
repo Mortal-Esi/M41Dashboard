@@ -1357,6 +1357,20 @@ async function main() {
       const updated = await syncHistory(sheets,DEDICATED_SUPPLY_SPREADSHEET_ID,
         dsHistory,dailyReport,dedicatedSupply.items,dedicatedSupply.impressionSnapshotDate);
       dedicatedSupply.daily=mapDaily(updated.raw,dedicatedSupply.items.map(x=>x.productId));
+      // Manual history often has no VendorID. Attribute only when the ProductID
+      // belongs to exactly one tracked vendor, so Brand filtering remains valid.
+      const owners=new Map();
+      for(const item of dedicatedSupply.items){
+        if(item.matchStatus!=='matched')continue;
+        const p=String(item.productId);
+        if(!owners.has(p))owners.set(p,new Set());
+        owners.get(p).add(String(item.vendorId));
+      }
+      for(const entry of dedicatedSupply.daily.rows){
+        if(entry.vendorId)continue;
+        const candidates=owners.get(String(entry.productId));
+        if(candidates?.size===1)entry.vendorId=[...candidates][0];
+      }
       dedicatedSupply.historySync={status:'ok',tab:updated.title,
         appendedRows:updated.added,asOf:dedicatedSupply.impressionSnapshotDate,
         issues:updated.quality};
