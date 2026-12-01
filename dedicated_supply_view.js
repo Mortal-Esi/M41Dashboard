@@ -66,45 +66,44 @@ function dsGroups(rows,itemsByKey) {
   }
   return [...groups.values()].sort((a,b)=>b.orders-a.orders);
 }
-// Build the complete calendar timeline, with null gaps for dates without valid stock.
+// Only plot dates with operational activity in the currently selected Brand / Item.
+// Orders > 0 or Sold > 0 is an activity proxy: a zero-order day isn't automatically
+// proof that no production happened. Preserve nulls on ACTIVE days with bad stock.
 function dsWasteSeries(ds,items) {
   const cutoff=ds.impressionSnapshotDate||'9999-12-31';
-  const allHistory=(ds.daily?.rows||[]).filter(r=>r.date<=cutoff);
-  const projectStart=allHistory.map(r=>r.date).sort()[0]||null;
-  const rows=allHistory
+  const rows=(ds.daily?.rows||[])
+    .filter(r=>r.date<=cutoff)
     .filter(r=>dsWasteVendorFilter==='all'||String(r.vendorId)===dsWasteVendorFilter)
     .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
   const grouped=new Map();
   for(const r of rows) {
-    if(!grouped.has(r.date))grouped.set(r.date,{date:r.date,waste:0,stock:0,valid:0,incomplete:0,estimated:0,recorded:0});
+    if(!grouped.has(r.date))grouped.set(r.date,{date:r.date,active:false,waste:0,stock:0,valid:0,incomplete:0,estimated:0,recorded:0});
     const d=grouped.get(r.date);
     const stock=r.stock, waste=r.waste, sold=r.sold;
-    // A history row with known stock and waste is valid only when quantities reconcile.
+    const active=(Number.isFinite(r.orders)&&r.orders>0)||(Number.isFinite(sold)&&sold>0);
+    if(active)d.active=true;
+    // Keep the existing stock-weighted waste calculation for active dates.
     if(stock!==null&&waste!==null&&sold!==null&&stock>0&&
        Number.isFinite(stock)&&Number.isFinite(waste)&&sold+waste<=stock+0.001) {
       d.stock+=stock;d.waste+=waste;d.valid++;
       if(/reportorderdaily|estimated/i.test(r.wasteSource||''))d.estimated++;
       else d.recorded++;
-    } else if((r.orders!==null&&r.orders>0)||(sold!==null&&sold>0)) {
+    } else if(active) {
       d.incomplete++;
     }
   }
-  if(!projectStart)return {rows:[],validDays:0,totalDays:0,start:null,end:cutoff};
-  // All filtered views retain the project's first recorded date on the x-axis.
-  // Do not synthesize zero waste for days without historical observations.
-  const result=[];
-  for(let day=new Date(projectStart+'T00:00:00Z');day.toISOString().slice(0,10)<=cutoff;
-      day.setUTCDate(day.getUTCDate()+1)) {
-    const date=day.toISOString().slice(0,10);
-    const d=grouped.get(date);
-    const pct=d&&d.valid>0&&d.incomplete===0?d.waste/d.stock*100:null;
-    result.push({date,pct,stock:d?.stock??null,waste:d?.waste??null,
-      valid:d?.valid||0,incomplete:d?.incomplete||0,
-      source:d?.estimated&&d.recorded?'Mixed':d?.estimated?'Estimated':'Historical'});
-    if(result.length>3650)break;
-  }
+  // Inactive and unobserved calendar dates are omitted, not converted to zero.
+  // Active dates with incomplete measurements remain null to preserve gaps.
+  const result=[...grouped.values()].filter(d=>d.active)
+    .sort((a,b)=>a.date.localeCompare(b.date))
+    .map(d=>({
+      date:d.date,
+      pct:d.valid>0&&d.incomplete===0?d.waste/d.stock*100:null,
+      stock:d.stock,waste:d.waste,valid:d.valid,incomplete:d.incomplete,
+      source:d.estimated&&d.recorded?'Mixed':d.estimated?'Estimated':'Historical',
+    }));
   return {rows:result,validDays:result.filter(x=>x.pct!==null).length,
-    totalDays:result.length,start:projectStart,end:cutoff};
+    totalDays:result.length,start:result[0]?.date||null,end:result.at(-1)?.date||null};
 }
 function drawDedicatedSupplyWasteChart(){
   const canvas=document.getElementById('dsWasteTrend');
@@ -275,7 +274,7 @@ function renderDedicatedSupply(){
   if(dsWasteItemFilter!=='all'&&!eligibleItems.some(x=>String(x.productId)===dsWasteItemFilter))
     dsWasteItemFilter='all';
   const wasteSeries=dsWasteSeries(ds,items);
-  html+='<div class="section-title" style="margin-top:20px">Daily waste rate · since first recorded day</div>'+
+  html+='<div class="section-title" style="margin-top:20px">Daily waste rate · active days only</div>'+
     '<div class="filter-bar" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">'+
       dsCombo('dsWasteVendorFilter','Brand',[['all','All brands'],...vendors],dsWasteVendorFilter)+
       dsCombo('dsWasteItemFilter','Item',itemOptions,dsWasteItemFilter)+
@@ -285,9 +284,10 @@ function renderDedicatedSupply(){
       '<div class="section-note" style="margin-top:10px">'+
       'Daily waste % = Sum(Waste Qty) / Sum(Allocated Stock Qty) × 100, weighted by stock. '+
       'Historical days use recorded waste; imported recent days use estimated unused capacity '+
-      '(DailyStock − Sold) only when Orders &gt; 0. Missing or unreconciled days are gaps, not zero. '+
+      '(DailyStock − Sold) only when Orders &gt; 0. Days without orders or sold are omitted. '+
+       'Missing or unreconciled active days are gaps, not zero. Dates on the x-axis show active days only. '+
       'Amber points indicate estimated days. Coverage: '+dsNum(wasteSeries.validDays)+' / '+
-      dsNum(wasteSeries.totalDays)+' days · '+dsEscape(wasteSeries.start||'—')+' → '+
+      dsNum(wasteSeries.totalDays)+' active days · '+dsEscape(wasteSeries.start||'—')+' → '+
       dsEscape(wasteSeries.end||'—')+'.</div></div>';
 
   html+='<div class="stat-row">'+
