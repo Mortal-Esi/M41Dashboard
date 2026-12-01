@@ -3,6 +3,7 @@
 // Daily source: ReportOrderDaily. MTD: MainData.NewMonthPO/NewMonthPS.
 // Impression is one *assumed-yesterday* snapshot; never impute history.
 let dsReportDate='latest';
+let dsBrandFilter='all';
 let dsVendorFilter='all';
 let dsSearchText='';
 let dsWasteVendorFilter='all';
@@ -12,6 +13,21 @@ PANEL_RENDERERS.dedicatedSupply=()=>renderDedicatedSupply();
 function dsNum(v) { return v===null||v===undefined||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString('en-US'); }
 function dsPct(n,d) { return n===null||d===null||!Number.isFinite(n)||!Number.isFinite(d)||d<=0 ? '—' : (n/d*100).toFixed(1)+'%'; }
 function dsEscape(v) { return escapeHtml(v===null||v===undefined?'—':String(v)); }
+// Brand is intentionally separate from VendorID (a branch). Known dedicated
+// brands are normalized here; other suppliers remain discoverable by name.
+function dsBrandName(item) {
+  const name=String(item?.vendorName||'').trim().replace(/ي/g,'ی').replace(/ك/g,'ک');
+  if(name.includes('ناریجه'))return 'ناریجه';
+  if(name.includes('میزبان'))return 'میزبان';
+  return name.replace(/\s*[（(].*$/,'').trim()||'Other / unspecified';
+}
+function dsMatchesBrand(item) {
+  return dsBrandFilter==='all'||dsBrandName(item)===dsBrandFilter;
+}
+function dsScopedItems(items) {
+  return (items||[]).filter(item=>dsMatchesBrand(item)&&
+    (dsVendorFilter==='all'||String(item.vendorId)===dsVendorFilter));
+}
 function dsSumComplete(rows,key,expected) {
   return rows.length===expected && rows.every(r=>r[key]!==null&&r[key]!==undefined)
     ? rows.reduce((sum,r)=>sum+r[key],0):null;
@@ -71,8 +87,10 @@ function dsGroups(rows,itemsByKey) {
 // proof that no production happened. Preserve nulls on ACTIVE days with bad stock.
 function dsWasteSeries(ds,items) {
   const cutoff=ds.impressionSnapshotDate||'9999-12-31';
+  // Reuse the same Brand/Vendor scope as every other Dedicated metric.
+  const allowed=new Set((items||[]).map(x=>String(x.productId)+'|'+String(x.vendorId)));
   const rows=(ds.daily?.rows||[])
-    .filter(r=>r.date<=cutoff)
+    .filter(r=>r.date<=cutoff&&allowed.has(String(r.productId)+'|'+String(r.vendorId)))
     .filter(r=>dsWasteVendorFilter==='all'||String(r.vendorId)===dsWasteVendorFilter)
     .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
   const grouped=new Map();
@@ -109,7 +127,7 @@ function drawDedicatedSupplyWasteChart(){
   const canvas=document.getElementById('dsWasteTrend');
   if(!canvas||!DATA?.dedicatedSupply)return;
   const ds=DATA.dedicatedSupply;
-  const series=dsWasteSeries(ds,ds.items||[]);
+  const series=dsWasteSeries(ds,dsScopedItems(ds.items||[]));
   const points=series.rows;
   drawDedicatedSupplyImpressionChart();
   if(typeof charts!=='undefined'&&charts.dsWasteTrend){charts.dsWasteTrend.destroy();delete charts.dsWasteTrend;}
@@ -182,7 +200,7 @@ function drawDedicatedSupplyImpressionChart(){
   const selected=dsReportDate==='latest'?lastDate:dsReportDate;
   if(selected==='all'||selected!==ds.impressionSnapshotDate)return;
   const slots=ds.impressionSlots||[];
-  const items=(ds.items||[]).filter(x=>dsVendorFilter==='all'||String(x.vendorId)===dsVendorFilter);
+  const items=dsScopedItems(ds.items||[]);
   const counts=dsSlotsSum(items,slots);
   if(!counts)return;
   charts.dsImpressionByTime=new Chart(canvas,{
@@ -205,13 +223,18 @@ function renderDedicatedSupply(){
 
   const items=ds.items||[];
   const itemByKey=new Map(items.map(x=>[String(x.productId)+'|'+String(x.vendorId),x]));
-  const vendors=[...new Map(items.filter(x=>x.vendorId).map(x=>[String(x.vendorId),x.vendorName||x.vendorId])).entries()]
+  const brands=[...new Set(items.map(dsBrandName))].sort((a,b)=>a.localeCompare(b,'fa'));
+  const brandItems=items.filter(dsMatchesBrand);
+  if(dsVendorFilter!=='all'&&!brandItems.some(x=>String(x.vendorId)===dsVendorFilter))
+    dsVendorFilter='all';
+  const vendors=[...new Map(brandItems.filter(x=>x.vendorId)
+    .map(x=>[String(x.vendorId),x.vendorName||x.vendorId])).entries()]
     .sort((a,b)=>a[1].localeCompare(b[1]));
   const latest=report.latest||report.dates[report.dates.length-1];
   const date=dsReportDate==='latest'?'latest':dsReportDate;
   const selectedDate=date==='latest'?latest:date;
   const dateOptions=[['latest','Latest · '+latest],['all','All reported days'],...report.dates.slice().reverse().map(d=>[d,d])];
-  const scopedItems=items.filter(item=>dsVendorFilter==='all'||String(item.vendorId)===dsVendorFilter);
+  const scopedItems=dsScopedItems(items);
   const scopedKeys=new Set(scopedItems.map(item=>item.productId+'|'+item.vendorId));
   const scopedRows=(report.byDate||[]).filter(row=>(date==='all'||row.date===selectedDate)&&scopedKeys.has(row.packId+'|'+row.vendorId));
   const todayRows=(report.byDate||[]).filter(row=>row.date===latest&&scopedKeys.has(row.packId+'|'+row.vendorId));
@@ -263,20 +286,24 @@ function renderDedicatedSupply(){
   let html='<div class="section-title" style="margin:0 0 14px">Dedicated Supply</div>'+
     '<div class="filter-bar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'+
       dsCombo('dsReportDate','Period',dateOptions,date)+
+      dsCombo('dsBrandFilter','Brand',[['all','All brands'],...brands.map(name=>[name,name])],dsBrandFilter)+
       dsCombo('dsVendorFilter','Vendor',[['all','All vendors'],...vendors],dsVendorFilter)+
     '</div>';
 
   // Historical waste trend has independent Brand + Item filters; not coupled
   // to the daily operational table's Period filter.
-  const eligibleItems=items.filter(x=>dsWasteVendorFilter==='all'||String(x.vendorId)===dsWasteVendorFilter);
+  const wasteVendors=vendors.filter(([id])=>scopedItems.some(x=>String(x.vendorId)===id));
+  if(dsWasteVendorFilter!=='all'&&!wasteVendors.some(([id])=>id===dsWasteVendorFilter))
+    dsWasteVendorFilter='all';
+  const eligibleItems=scopedItems.filter(x=>dsWasteVendorFilter==='all'||String(x.vendorId)===dsWasteVendorFilter);
   const itemOptions=[['all','All items'],...eligibleItems.map(x=>[
     String(x.productId),(x.title||x.productId)+' (#'+x.productId+')'])];
   if(dsWasteItemFilter!=='all'&&!eligibleItems.some(x=>String(x.productId)===dsWasteItemFilter))
     dsWasteItemFilter='all';
-  const wasteSeries=dsWasteSeries(ds,items);
+  const wasteSeries=dsWasteSeries(ds,scopedItems);
   html+='<div class="section-title" style="margin-top:20px">Daily waste rate · active days only</div>'+
     '<div class="filter-bar" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">'+
-      dsCombo('dsWasteVendorFilter','Brand',[['all','All brands'],...vendors],dsWasteVendorFilter)+
+      dsCombo('dsWasteVendorFilter','Waste vendor',[['all','All vendors'],...wasteVendors],dsWasteVendorFilter)+
       dsCombo('dsWasteItemFilter','Item',itemOptions,dsWasteItemFilter)+
     '</div>'+
     '<div class="chart-box" style="padding:18px;margin-top:12px">'+
@@ -370,7 +397,16 @@ function renderDedicatedSupply(){
 document.getElementById('root').addEventListener('change',e=>{
   if(currentPanel!=='dedicatedSupply')return;
   if(e.target.id==='dsReportDate'){dsReportDate=e.target.value;render();}
-  if(e.target.id==='dsVendorFilter'){dsVendorFilter=e.target.value;render();}
+  if(e.target.id==='dsBrandFilter'){
+    dsBrandFilter=e.target.value;
+    dsVendorFilter='all';dsWasteVendorFilter='all';dsWasteItemFilter='all';
+    render();
+  }
+  if(e.target.id==='dsVendorFilter'){
+    dsVendorFilter=e.target.value;
+    dsWasteVendorFilter='all';dsWasteItemFilter='all';
+    render();
+  }
   if(e.target.id==='dsWasteVendorFilter'){dsWasteVendorFilter=e.target.value;dsWasteItemFilter='all';render();}
   if(e.target.id==='dsWasteItemFilter'){dsWasteItemFilter=e.target.value;render();}
 });
