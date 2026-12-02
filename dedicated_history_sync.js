@@ -1,6 +1,7 @@
 'use strict';
 // Append missing ReportOrderDaily product-days to the existing Dedicated history tab.
-// Historical observations are never overwritten. ReportOrderDaily does NOT provide
+// Recorded historical observations are never overwritten; estimates can be reconciled to the dated schedule.
+// ReportOrderDaily does NOT provide
 // physical stock or waste; recent rows therefore carry an explicit estimate label.
 const norm=x=>String(x==null?'':x).trim().toLowerCase().replace(/[\s_\-]/g,'');
 const val=x=>x==null?'':String(x).trim();
@@ -48,7 +49,32 @@ function identify(tabs, headerGrids, configured=''){
   throw Error('Multiple possible Dedicated history tabs: '+eligible.map(x=>x.title).join(', ')+'. Configure DEDICATED_SUPPLY_HISTORY_TAB.');
 }
 function validHeader(h){const c=cols(h);return c.date>=0&&c.id>=0&&c.sold>=0&&c.waste>=0;}
-function planAppend(grid, report, items, yesterday) {
+// A dated schedule is authoritative for planned stock; never substitute today's stock.
+function parseStockSchedule(grid) {
+  const header=(grid[0]||[]).map(norm);
+  const c=Object.fromEntries(['Date','VendorID','PackID','DailyStock'].map(k=>[k,header.indexOf(norm(k))]));
+  if(Object.values(c).some(i=>i<0))throw Error('Stock_Schedule schema missing Date, VendorID, PackID or DailyStock');
+  const result=new Map();
+  for(let i=1;i<grid.length;i++){
+    const row=grid[i]||[];
+    if(!row.some(x=>val(x)))continue;
+    const date=dateOf(row[c.Date]),vendor=id(row[c.VendorID]),pack=id(row[c.PackID]),stock=number(row[c.DailyStock]);
+    if(!date||!vendor||!pack||stock===null)throw Error('Invalid Stock_Schedule row '+(i+1));
+    const key=date+'|'+pack+'|'+vendor;
+    if(result.has(key)&&result.get(key)!==stock)throw Error('Conflicting Stock_Schedule entries: '+key);
+    result.set(key,stock);
+  }
+  return result;
+}
+function estimateDatedStock(orders,sold,capacity) {
+  const active=orders>0||sold>0;
+  if(!active)return {stock:0,waste:0,over:false,source:'ReportOrderDaily | inactive by orders/sold'};
+  if(capacity===null||capacity===undefined)return {stock:null,waste:null,over:false,source:'ReportOrderDaily | missing dated stock'};
+  const over=sold>capacity;
+  return {stock:capacity,waste:Math.max(0,capacity-sold),over,
+    source:'ReportOrderDaily | Stock_Schedule | estimated unused capacity'+(over?' | Sold exceeds stock':'')};
+}
+function planAppend(grid, report, items, yesterday, schedule=new Map()) {
   if(!grid?.length||!validHeader(grid[0]))throw Error('Dedicated ledger header is missing or incompatible');
   if(report.status==='quality_warning'&&(report.invalid||report.duplicates))throw Error('ReportOrderDaily has invalid/duplicate tracked rows; refusing history append');
   const header=grid[0].map(val),c=cols(header);
@@ -92,7 +118,7 @@ function planAppend(grid, report, items, yesterday) {
     if(!mappingById.has(target))mappingById.set(target,new Set());
     mappingById.get(target).add(vid);
   }
-  const existing=new Set(), latestByItem=new Map();
+  const existing=new Set(), latestByItem=new Map(), repairs=[], quality=[];
   let latestHistoryDate='';
   for(let i=1;i<grid.length;i++){
     const row=grid[i]||[];
@@ -108,12 +134,24 @@ function planAppend(grid, report, items, yesterday) {
     else existing.add(date+'|'+product+'|*');
     if(date>latestHistoryDate)latestHistoryDate=date;
     if(resolvedVid){
+      // Only correct imported estimates with an exact scheduled date. Preserve manually recorded history.
+      const item=items.find(x=>id(x.productId)===product&&id(x.vendorId)===resolvedVid&&x.matchStatus==='matched');
+      const scheduleKey=date+'|'+id(item?.packId)+'|'+resolvedVid;
+      if(date<=yesterday&&item&&schedule.has(scheduleKey)&&/^ReportOrderDaily\b/i.test(val(row[c.source]))){
+        const orders=number(row[c.orders]),sold=number(row[c.sold]);
+        if(orders!==null&&sold!==null){
+          const estimate=estimateDatedStock(orders,sold,schedule.get(scheduleKey));
+          if(estimate.over)quality.push(scheduleKey+' sold exceeds dated planned stock');
+          const fields=[[c.stock,estimate.stock],[c.waste,estimate.waste],[c.source,estimate.source]];
+          for(const [column,value] of fields)if(val(row[column])!==val(value))repairs.push({row:i+1,column,value:value===null?'':value});
+        }
+      }
       const itemKey=product+'|'+resolvedVid;
       if(date>(latestByItem.get(itemKey)||''))latestByItem.set(itemKey,date);
     }
   }
   const sorted=(report.rows||[]).filter(x=>x.date<=yesterday).sort((a,b)=>a.date.localeCompare(b.date)||a.packId.localeCompare(b.packId)||a.vendorId.localeCompare(b.vendorId));
-  const additions=[],quality=[];
+  const additions=[];
   for(const row of sorted){
     const item=mapped.get(id(row.packId)+'|'+id(row.vendorId));
     if(!item)continue;
@@ -128,11 +166,10 @@ function planAppend(grid, report, items, yesterday) {
       throw Error('Historical ledger lacks VendorID but ProductID maps to multiple vendors: '+product);
     const orders=number(row.orders),sold=number(row.sold);
     if(orders===null||sold===null)throw Error('Invalid ReportOrderDaily values for '+key);
-    const capacity=number(item.dailyStock);
-    // Orders>0 is only an activity proxy. For unobserved production, stock/waste stay unknown.
-    const credibleStock=orders>0&&capacity!==null&&sold<=capacity?capacity:null;
-    if(orders>0&&capacity!==null&&sold>capacity)quality.push(key+' sold exceeds current stock setting; waste unavailable');
-    const waste=credibleStock!==null?credibleStock-sold:null;
+    const capacity=schedule.get(row.date+'|'+id(item.packId)+'|'+vid)??null;
+    const estimate=estimateDatedStock(orders,sold,capacity);
+    if(estimate.over)quality.push(key+' sold exceeds dated planned stock; waste clamped to 0');
+    if(estimate.stock===null)quality.push(key+' missing dated Stock_Schedule entry');
     if(!row.details||!report.fields.every(name=>Object.prototype.hasOwnProperty.call(row.details,name)))
       throw Error('Incomplete ReportOrderDaily detail for '+key+'; no partial row will be appended');
     const cells=Array(header.length).fill('');
@@ -145,9 +182,9 @@ function planAppend(grid, report, items, yesterday) {
     if(c.vendorName>=0)cells[c.vendorName]=val(item.vendorName);
     cells[c.orders]=orders;
     cells[c.sold]=sold;
-    cells[c.waste]=waste===null?'':waste;
-    cells[c.stock]=credibleStock===null?'':credibleStock;
-    cells[c.source]='ReportOrderDaily | estimated unused capacity';
+    cells[c.waste]=estimate.waste===null?'':estimate.waste;
+    cells[c.stock]=estimate.stock===null?'':estimate.stock;
+    cells[c.source]=estimate.source;
     // Full daily source detail: 23 current columns, and future added
     // nonempty headers, with original source types preserved where useful.
     const numericSource=new Set(['Rate','Kitchen','CityID','MarketingAreaID',
@@ -172,7 +209,7 @@ function planAppend(grid, report, items, yesterday) {
     additions.push(cells);
     existing.add(key);
   }
-  return {header,originalWidth,additions,quality,already:existing.size};
+  return {header,originalWidth,additions,repairs,quality,already:existing.size};
 }
 async function loadHistory(sheets,spreadsheetId,tabs,configured='') {
   const candidates=tabs.filter(t=>t.title!=='Dedicated'&&t.title!=='Force');
@@ -185,8 +222,8 @@ async function loadHistory(sheets,spreadsheetId,tabs,configured='') {
   const properties=tabs.find(t=>t.title===title);
   return {title,grid:values.data.values||[],sheetId:properties?.sheetId,columnCount:properties?.gridProperties?.columnCount||0};
 }
-async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday) {
-  const plan=planAppend(history.grid,report,items,yesterday);
+async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday,schedule=new Map()) {
+  const plan=planAppend(history.grid,report,items,yesterday,schedule);
   const tab=quoteTab(history.title);
   // Sheets values.update cannot write beyond a sheet's grid dimensions.
   if(history.columnCount>0&&plan.header.length>history.columnCount){
@@ -205,6 +242,10 @@ async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday) 
       spreadsheetId,range:tab+'!'+left+'1:'+right+'1',
       valueInputOption:'RAW',requestBody:{values:[newHeader]}});
   }
+  if(plan.repairs.length)await sheets.spreadsheets.values.batchUpdate({
+    spreadsheetId,requestBody:{valueInputOption:'RAW',data:plan.repairs.map(p=>({
+      range:tab+'!'+colName(p.column)+p.row,values:[[p.value]]
+    }))}});
   if(plan.additions.length)await sheets.spreadsheets.values.append({
     spreadsheetId,range:tab+'!A:'+colName(plan.header.length-1),
     valueInputOption:'RAW',insertDataOption:'INSERT_ROWS',
@@ -214,6 +255,6 @@ async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday) 
     spreadsheetId,range:tab,valueRenderOption:'FORMATTED_VALUE'});
   const grid=refreshed.data.values||[];
   const raw=grid.slice(1).map(row=>Object.fromEntries(grid[0].map((h,i)=>[h,row[i]===undefined?null:row[i]])));
-  return {title:history.title,added:plan.additions.length,quality:plan.quality,raw};
+  return {title:history.title,added:plan.additions.length,repairedRows:new Set(plan.repairs.map(p=>p.row)).size,quality:plan.quality,raw};
 }
-module.exports={cols,identify,validHeader,planAppend,loadHistory,syncHistory,dateOf};
+module.exports={cols,identify,validHeader,planAppend,loadHistory,syncHistory,dateOf,parseStockSchedule,estimateDatedStock};
