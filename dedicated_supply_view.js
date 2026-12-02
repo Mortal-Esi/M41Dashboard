@@ -95,32 +95,39 @@ function dsWasteSeries(ds,items) {
     .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
   const grouped=new Map();
   for(const r of rows) {
-    if(!grouped.has(r.date))grouped.set(r.date,{date:r.date,active:false,waste:0,stock:0,valid:0,incomplete:0,estimated:0,recorded:0});
+    if(!grouped.has(r.date))grouped.set(r.date,{date:r.date,active:false,waste:0,stock:0,valid:0,incomplete:0,estimated:0,recorded:0,overCapacity:0});
     const d=grouped.get(r.date);
     const stock=r.stock, waste=r.waste, sold=r.sold;
     const active=(Number.isFinite(r.orders)&&r.orders>0)||(Number.isFinite(sold)&&sold>0);
     if(active)d.active=true;
-    // Keep the existing stock-weighted waste calculation for active dates.
-    if(stock!==null&&waste!==null&&sold!==null&&stock>0&&
-       Number.isFinite(stock)&&Number.isFinite(waste)&&sold+waste<=stock+0.001) {
+    // Planned stock is retained even if sales exceeded it: estimated waste is zero,
+    // not negative. Only permit that exception for imported estimates, never audited rows.
+    const estimated=/reportorderdaily|estimated/i.test(r.wasteSource||'');
+    const over=estimated&&Number.isFinite(stock)&&Number.isFinite(sold)&&sold>stock;
+    if(over)d.overCapacity++;
+    if(Number.isFinite(stock)&&Number.isFinite(waste)&&Number.isFinite(sold)&&stock>0&&waste>=0&&
+       (sold+waste<=stock+0.001||(over&&waste===0))) {
       d.stock+=stock;d.waste+=waste;d.valid++;
-      if(/reportorderdaily|estimated/i.test(r.wasteSource||''))d.estimated++;
+      if(estimated)d.estimated++;
       else d.recorded++;
     } else if(active) {
       d.incomplete++;
     }
   }
   // Inactive and unobserved calendar dates are omitted, not converted to zero.
-  // Active dates with incomplete measurements remain null to preserve gaps.
+  // Partial days use only valid stock/waste rows and are visibly flagged; no valid rows => gap.
   const result=[...grouped.values()].filter(d=>d.active)
     .sort((a,b)=>a.date.localeCompare(b.date))
     .map(d=>({
       date:d.date,
-      pct:d.valid>0&&d.incomplete===0?d.waste/d.stock*100:null,
-      stock:d.stock,waste:d.waste,valid:d.valid,incomplete:d.incomplete,
+      pct:d.valid>0?d.waste/d.stock*100:null,
+      stock:d.stock,waste:d.waste,valid:d.valid,incomplete:d.incomplete,overCapacity:d.overCapacity,
+      partial:d.incomplete>0,
       source:d.estimated&&d.recorded?'Mixed':d.estimated?'Estimated':'Historical',
     }));
   return {rows:result,validDays:result.filter(x=>x.pct!==null).length,
+    partialDays:result.filter(x=>x.partial&&x.pct!==null).length,
+    flaggedDays:result.filter(x=>x.overCapacity>0).length,
     totalDays:result.length,start:result[0]?.date||null,end:result.at(-1)?.date||null};
 }
 function drawDedicatedSupplyWasteChart(){
@@ -137,7 +144,7 @@ function drawDedicatedSupplyWasteChart(){
     data:{labels:points.map(x=>x.date),datasets:[{
       label:'Waste / Allocated Stock',data:points.map(x=>x.pct),
       borderColor:'#4C8CFF',backgroundColor:'rgba(76,140,255,0.09)',
-      pointBackgroundColor:points.map(x=>x.source==='Estimated'?'#F2B84B':'#4C8CFF'),
+      pointBackgroundColor:points.map(x=>x.partial||x.overCapacity?'#EF8354':x.source!=='Historical'?'#F2B84B':'#4C8CFF'),
       pointRadius:points.map(x=>x.pct===null?0:points.length>120?1.5:3),
       spanGaps:false,tension:0.15,fill:true,
     }]},
@@ -147,7 +154,8 @@ function drawDedicatedSupplyWasteChart(){
         label:ctx=>ctx.parsed.y===null?'Unavailable':('Waste: '+ctx.parsed.y.toFixed(1)+'%'),
         afterLabel:ctx=>{const row=points[ctx.dataIndex];
           return ['Wasted: '+dsNum(row.waste),'Allocated stock: '+dsNum(row.stock),
-            'Source: '+row.source,'Complete items: '+row.valid];}
+            'Source: '+row.source+(row.partial?' | Partial':''),'Included items: '+row.valid,
+            'Incomplete active items: '+row.incomplete,'Sold > planned stock: '+row.overCapacity];}
       }}},
       scales:{
         y:{beginAtZero:true,max:100,ticks:{callback:v=>v+'%'},
@@ -311,9 +319,9 @@ function renderDedicatedSupply(){
       '<div class="section-note" style="margin-top:10px">'+
       'Daily waste % = Sum(Waste Qty) / Sum(Allocated Stock Qty) × 100, weighted by stock. '+
       'Historical days use recorded waste; imported recent days use estimated unused capacity '+
-      '(DailyStock − Sold) only when Orders &gt; 0. Days without orders or sold are omitted. '+
-       'Missing or unreconciled active days are gaps, not zero. Dates on the x-axis show active days only. '+
-      'Amber points indicate estimated days. Coverage: '+dsNum(wasteSeries.validDays)+' / '+
+      '(max(0, dated planned stock − Sold)) for active items. Days without orders or sold are omitted. '+
+      'Partial days include only valid rows; dates with no valid rows are gaps. Amber = estimated; orange = partial or sold above planned stock. '+
+      'Partial days: '+dsNum(wasteSeries.partialDays)+'; flagged days: '+dsNum(wasteSeries.flaggedDays)+'. Coverage: '+dsNum(wasteSeries.validDays)+' / '+
       dsNum(wasteSeries.totalDays)+' active days · '+dsEscape(wasteSeries.start||'—')+' → '+
       dsEscape(wasteSeries.end||'—')+'.</div></div>';
 
@@ -391,7 +399,7 @@ function renderDedicatedSupply(){
         '<div style="font-size:12px;margin-top:5px">'+dsNum(count)+'</div>'+
         '<div class="dim" style="font-size:10px;white-space:nowrap">'+dsEscape(k)+'</div></div>';}).join('')+
     '</div></div></div>';
-  html+='<div class="section-note" style="margin-top:12px">Waste: 0 when Orders=0; otherwise max(0, DailyStock−Sold). Operational estimate, not audited spoilage. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; observed time buckets are not continuous availability. Avoid comparing non-matching periods.</div>';
+  html+='<div class="section-note" style="margin-top:12px">Waste: 0 when Orders=Sold=0; otherwise max(0, dated planned stock−Sold). Missing dated stock is unknown. Operational estimate, not audited spoilage. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; observed time buckets are not continuous availability. Avoid comparing non-matching periods.</div>';
   return html;
 }
 document.getElementById('root').addEventListener('change',e=>{
