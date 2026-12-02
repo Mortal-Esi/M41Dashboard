@@ -26,7 +26,7 @@ const { google } = require('googleapis');
 const { buildCoverageHistory, buildLeadsModule, readDailyJiraFile } = require('./history_modules');
 const { buildCpoSummary } = require('./cpo_summary');
 const { buildDedicatedSupply, mapDaily } = require('./dedicated_supply');
-const { loadHistory, syncHistory, dateOf, cols } = require('./dedicated_history_sync');
+const { loadHistory, syncHistory, dateOf, cols, parseStockSchedule } = require('./dedicated_history_sync');
 const { parseReportOrderDaily, enrichDedicatedReport } = require('./dedicated_order_daily');
 
 // ============================================================
@@ -609,7 +609,7 @@ async function main() {
   // ---- DEDICATED SUPPLY: first-tab Product IDs + optional product-level ledger ----
   // This is a separate Sheet and must be shared with the LOCAL service account.
   // A read failure must not break the rest of the dashboard refresh.
-  let dsIdGrid = [], dsDailyRaw = null, dsSourceTab = '', dsHistory = null;
+  let dsIdGrid = [], dsDailyRaw = null, dsSourceTab = '', dsHistory = null, dsStockSchedule = new Map();
   let dsSourceStatus = 'not_configured', dsSourceError = '';
   if (DEDICATED_SUPPLY_SPREADSHEET_ID) {
     try {
@@ -636,6 +636,12 @@ async function main() {
       // Never select the Dedicated product list or the Force tab.
       dsHistory = await loadHistory(sheets, DEDICATED_SUPPLY_SPREADSHEET_ID,
         dsTabs, DEDICATED_SUPPLY_HISTORY_TAB);
+      const scheduleTab=dsTabs.find(t=>t.title==='Stock_Schedule');
+      if(!scheduleTab)throw Error('Stock_Schedule tab is missing; dated stock cannot be calculated safely');
+      const scheduleResponse=await sheets.spreadsheets.values.get({
+        spreadsheetId:DEDICATED_SUPPLY_SPREADSHEET_ID,range:sheetRange(scheduleTab.title),valueRenderOption:'FORMATTED_VALUE'});
+      dsStockSchedule=parseStockSchedule(scheduleResponse.data.values||[]);
+      console.log('  Dedicated dated stock: '+dsStockSchedule.size+' scheduled product-days');
       const grid = dsHistory.grid;
       dsDailyRaw = grid.slice(1).map(row => Object.fromEntries(
         grid[0].map((h,i) => [h, row[i] === undefined ? null : row[i]])));
@@ -1455,10 +1461,15 @@ async function main() {
         .map(r=>dateOf(r[historyCols.date])).filter(Boolean).sort();
       await hydrateDedicatedReportDetail(sheets,SPREADSHEET_ID,dailyReport,
         historyDates[0]||null,dedicatedSupply.impressionSnapshotDate);
-      dedicatedSupply.reportOrderDaily=enrichDedicatedReport(dedicatedSupply.items,dailyReport);
+      const historicalStock=new Map();
+      for(const row of dedicatedSupply.daily.rows){
+        const matched=dedicatedSupply.items.filter(x=>String(x.productId)===String(row.productId)&&(!row.vendorId||String(x.vendorId)===String(row.vendorId)));
+        if(matched.length===1&&row.stock!==null)historicalStock.set(row.date+'|'+row.productId+'|'+matched[0].vendorId,row.stock);
+      }
+      dedicatedSupply.reportOrderDaily=enrichDedicatedReport(dedicatedSupply.items,dailyReport,dsStockSchedule,historicalStock);
       // Only yesterday or older dates may be committed into history.
       const updated = await syncHistory(sheets,DEDICATED_SUPPLY_SPREADSHEET_ID,
-        dsHistory,dailyReport,dedicatedSupply.items,dedicatedSupply.impressionSnapshotDate);
+        dsHistory,dailyReport,dedicatedSupply.items,dedicatedSupply.impressionSnapshotDate,dsStockSchedule);
       dedicatedSupply.daily=mapDaily(updated.raw,dedicatedSupply.items.map(x=>x.productId));
       // Manual history often has no VendorID. Attribute only when the ProductID
       // belongs to exactly one tracked vendor, so Brand filtering remains valid.
@@ -1475,10 +1486,10 @@ async function main() {
         if(candidates?.size===1)entry.vendorId=[...candidates][0];
       }
       dedicatedSupply.historySync={status:'ok',tab:updated.title,
-        appendedRows:updated.added,asOf:dedicatedSupply.impressionSnapshotDate,
+        appendedRows:updated.added,repairedRows:updated.repairedRows,asOf:dedicatedSupply.impressionSnapshotDate,
         issues:updated.quality};
       console.log('  Dedicated history: '+updated.added+' new rows appended to '+updated.title+
-        '; '+dedicatedSupply.daily.rows.length+' historical rows in dashboard');
+        '; '+updated.repairedRows+' estimated rows reconciled; '+dedicatedSupply.daily.rows.length+' historical rows in dashboard');
       console.log('  Dedicated daily report: '+dailyReport.dates.length+' dates, '+
         dailyReport.rows.length+' matching pack/date/vendor rows');
     } catch(error) {
