@@ -1,8 +1,9 @@
 'use strict';
 // Dedicated Supply — compact decision-oriented report.
-// Daily source: ReportOrderDaily. MTD: MainData.NewMonthPO/NewMonthPS.
-// Impression is one *assumed-yesterday* snapshot; never impute history.
-let dsReportDate='latest';
+// Period metrics: Dedicated history ledger (including synced ReportOrderDaily).
+// Current MTD and rating snapshots are separately labeled; impressions are single-day only.
+let dsReportDate='historical';
+let dsCustomDate='';
 let dsBrandFilter='all';
 let dsVendorFilter='all';
 let dsSearchText='';
@@ -28,8 +29,24 @@ function dsScopedItems(items) {
   return (items||[]).filter(item=>dsMatchesBrand(item)&&
     (dsVendorFilter==='all'||String(item.vendorId)===dsVendorFilter));
 }
+function dsYesterdayTehran(now=new Date()) {
+  const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now).map(p=>[p.type,p.value]));
+  const d=new Date(Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day)-1));
+  return d.toISOString().slice(0,10);
+}
+function dsPeriod(ds,mode=dsReportDate,custom=dsCustomDate,now=new Date()) {
+  const end=dsYesterdayTehran(now);
+  const dates=[...new Set((ds.daily?.rows||[]).map(r=>r.date).filter(d=>d&&d<=end))].sort();
+  const start=dates[0]||null;
+  const today=new Date(new Date(end+'T00:00:00Z').getTime()+86400000).toISOString().slice(0,10);
+  const monthStart=today.slice(0,7)+'-01';
+  const single=mode==='yesterday'?end:mode==='custom'?(custom||end):null;
+  const from=single||(mode==='mtd'?monthStart:start);
+  const to=single||end;
+  return {start,end,from,to,single,dates:dates.filter(d=>from&&d>=from&&d<=to),includes:d=>!!from&&d>=from&&d<=to&&d<=end};
+}
 function dsSumComplete(rows,key,expected) {
-  return rows.length===expected && rows.every(r=>r[key]!==null&&r[key]!==undefined)
+  return rows.length>0 && rows.length===expected && rows.every(r=>Number.isFinite(r[key]))
     ? rows.reduce((sum,r)=>sum+r[key],0):null;
 }
 function dsMetric(label,value,sub='') {
@@ -69,14 +86,14 @@ function dsGroups(rows,itemsByKey) {
     const vid=row.vendorId;
     if(!groups.has(vid))groups.set(vid,{
       vendorId:vid,vendorName:item?.vendorName||'—',
-      packs:new Set(), orders:0,sold:0,waste:0,unknownWaste:false,
+      packs:new Set(), orders:0,sold:0,waste:0,unknownWaste:false,unknownOrders:false,unknownSold:false,
       impressions:0,impressionKnown:true,mtdOrders:0,mtdSold:0,
       mtdOrdersKnown:true,mtdSoldKnown:true,
     });
     const g=groups.get(vid);
     g.packs.add(row.packId);
-    if(row.orders!==null)g.orders+=row.orders;
-    if(row.sold!==null)g.sold+=row.sold;
+    if(Number.isFinite(row.orders))g.orders+=row.orders;else g.unknownOrders=true;
+    if(Number.isFinite(row.sold))g.sold+=row.sold;else g.unknownSold=true;
     if(row.waste===null)g.unknownWaste=true;else g.waste+=row.waste;
     if(row.impressions===null)g.impressionKnown=false;else g.impressions+=row.impressions;
   }
@@ -86,11 +103,11 @@ function dsGroups(rows,itemsByKey) {
 // Orders > 0 or Sold > 0 is an activity proxy: a zero-order day isn't automatically
 // proof that no production happened. Preserve nulls on ACTIVE days with bad stock.
 function dsWasteSeries(ds,items) {
-  const cutoff=ds.impressionSnapshotDate||'9999-12-31';
+  const period=dsPeriod(ds);
   // Reuse the same Brand/Vendor scope as every other Dedicated metric.
   const allowed=new Set((items||[]).map(x=>String(x.productId)+'|'+String(x.vendorId)));
   const rows=(ds.daily?.rows||[])
-    .filter(r=>r.date<=cutoff&&allowed.has(String(r.productId)+'|'+String(r.vendorId)))
+    .filter(r=>period.includes(r.date)&&allowed.has(String(r.productId)+'|'+String(r.vendorId)))
     .filter(r=>dsWasteVendorFilter==='all'||String(r.vendorId)===dsWasteVendorFilter)
     .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
   const grouped=new Map();
@@ -204,9 +221,8 @@ function drawDedicatedSupplyImpressionChart(){
   if(typeof charts!=='undefined'&&charts.dsImpressionByTime){charts.dsImpressionByTime.destroy();delete charts.dsImpressionByTime;}
   const canvas=document.getElementById('dsImpressionByTime'),ds=DATA?.dedicatedSupply;
   if(!canvas||!ds)return;
-  const lastDate=ds.reportOrderDaily?.latest||(ds.reportOrderDaily?.dates||[]).at(-1);
-  const selected=dsReportDate==='latest'?lastDate:dsReportDate;
-  if(selected==='all'||selected!==ds.impressionSnapshotDate)return;
+  const period=dsPeriod(ds);
+  if(!period.single||period.single!==ds.impressionSnapshotDate)return;
   const slots=ds.impressionSlots||[];
   const items=dsScopedItems(ds.items||[]);
   const counts=dsSlotsSum(items,slots);
@@ -226,8 +242,7 @@ function renderDedicatedSupply(){
   if(!ds)return '<div class="empty-state">Refresh the encrypted dashboard data to activate Dedicated Supply.</div>';
   if(ds.status!=='ok')return '<div class="empty-state">Dedicated source unavailable: '+dsEscape(ds.sourceError||ds.status)+'.</div>';
   const report=ds.reportOrderDaily;
-  if(!report||!(report.dates||[]).length)return '<div class="empty-state">ReportOrderDaily is not available in this encrypted snapshot.'+
-    (report?.sourceError?' '+dsEscape(report.sourceError):'')+'</div>';
+  if(!(ds.daily?.rows||[]).length)return '<div class="empty-state">Dedicated historical ledger is not available in this encrypted snapshot.</div>';
 
   const items=ds.items||[];
   const itemByKey=new Map(items.map(x=>[String(x.productId)+'|'+String(x.vendorId),x]));
@@ -238,16 +253,15 @@ function renderDedicatedSupply(){
   const vendors=[...new Map(brandItems.filter(x=>x.vendorId)
     .map(x=>[String(x.vendorId),x.vendorName||x.vendorId])).entries()]
     .sort((a,b)=>a[1].localeCompare(b[1]));
-  const latest=report.latest||report.dates[report.dates.length-1];
-  const date=dsReportDate==='latest'?'latest':dsReportDate;
-  const selectedDate=date==='latest'?latest:date;
-  const dateOptions=[['latest','Latest · '+latest],['all','All reported days'],...report.dates.slice().reverse().map(d=>[d,d])];
+  const period=dsPeriod(ds);
+  const dateOptions=[['historical','Historical'],['mtd','Month to Date'],['yesterday','Yesterday'],['custom','Custom Date']];
   const scopedItems=dsScopedItems(items);
-  const scopedKeys=new Set(scopedItems.map(item=>item.productId+'|'+item.vendorId));
-  const scopedRows=(report.byDate||[]).filter(row=>(date==='all'||row.date===selectedDate)&&scopedKeys.has(row.packId+'|'+row.vendorId));
-  const todayRows=(report.byDate||[]).filter(row=>row.date===latest&&scopedKeys.has(row.packId+'|'+row.vendorId));
-  const expected=scopedItems.length*(date==='all'?report.dates.length:1);
-  const sum=key=>dsSumComplete(scopedRows,key,expected);
+  const scopedKeys=new Set(scopedItems.map(item=>String(item.productId)+'|'+String(item.vendorId)));
+  // The committed ledger preserves the project's original historical records and synced estimates.
+  // Missing calendar/product-days are not manufactured as zero rows.
+  const scopedRows=(ds.daily?.rows||[]).filter(row=>period.includes(row.date)&&scopedKeys.has(String(row.productId)+'|'+String(row.vendorId)))
+    .map(row=>({...row,packId:String(row.productId),vendorId:String(row.vendorId)}));
+  const sum=key=>dsSumComplete(scopedRows,key,scopedRows.length);
   const orders=sum('orders'),sold=sum('sold'),waste=sum('waste');
   const mtdOrders=scopedItems.length&&scopedItems.every(x=>x.mtdOrders!==null&&x.mtdOrders!==undefined)
     ?scopedItems.reduce((a,x)=>a+x.mtdOrders,0):null;
@@ -255,22 +269,21 @@ function renderDedicatedSupply(){
     ?scopedItems.reduce((a,x)=>a+x.mtdSold,0):null;
   // A single undated rolling snapshot, attributed provisionally to yesterday.
   const impressionDate=ds.impressionSnapshotDate||null;
-  const singleDate=date!=='all'?selectedDate:null;
+  const singleDate=period.single;
   const impressionAligned=!!singleDate&&singleDate===impressionDate;
   const impressionSlots=Array.isArray(ds.impressionSlots)?ds.impressionSlots:[];
   const impressionSeries=impressionAligned?dsSlotsSum(scopedItems,impressionSlots):null;
-  const impressions=impressionAligned&&scopedItems.length&&scopedItems.every(x=>x.impressionsYesterday!==null)
+  const impressions=impressionAligned&&scopedItems.length&&scopedItems.every(x=>Number.isFinite(x.impressionsYesterday))
     ?scopedItems.reduce((a,x)=>a+x.impressionsYesterday,0):null;
   const overallExposure=impressionAligned?dsExposure(scopedItems,impressionSlots):null;
   const conversion=impressions!==null&&orders!==null?dsPct(orders,impressions):'—';
-  const stock=scopedItems.length&&scopedItems.every(x=>x.dailyStock!==null)
-    ?scopedItems.reduce((a,x)=>a+x.dailyStock,0):null;
+  const stock=sum('stock');
   const rating=dsRateBreakdown(scopedItems);
-  const countActive=scopedRows.filter(x=>x.orders>0).length;
+  const countActive=scopedRows.filter(x=>x.orders>0||x.sold>0).length;
   // All summary and vendor/product values should use the SAME date filter.
   const selectedRows=scopedRows.map(r=>{
     const item=itemByKey.get(r.packId+'|'+r.vendorId);
-    const imp=(impressionDate&&r.date===impressionDate&&item?.impressionsYesterday!==null)
+    const imp=(impressionDate&&r.date===impressionDate&&Number.isFinite(item?.impressionsYesterday))
       ? item.impressionsYesterday : null;
     return {...r,
       vendorName:item?.vendorName||'—',title:item?.title||'—',rate:item?.rate??null,
@@ -290,16 +303,18 @@ function renderDedicatedSupply(){
     g.avgRate=dsRateBreakdown(vendorItems).avg;
     g.impressionExposure=impressionAligned?dsExposure(vendorItems,impressionSlots):null;
   }
-  const rawQuality=(report.issues||[]);
+  const rawQuality=[...(report?.issues||[]),...(ds.historySync?.issues||[])];
   let html='<div class="section-title" style="margin:0 0 14px">Dedicated Supply</div>'+
     '<div class="filter-bar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'+
-      dsCombo('dsReportDate','Period',dateOptions,date)+
+      dsCombo('dsReportDate','Period',dateOptions,dsReportDate)+
+      (dsReportDate==='custom'?'<label class="flabel" for="dsCustomDate">Date</label><input id="dsCustomDate" type="date" min="'+escapeAttr(period.start||period.end)+'" max="'+escapeAttr(period.end)+'" value="'+escapeAttr(period.single||period.end)+'" style="background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:8px;color-scheme:dark">':'')+
       dsCombo('dsBrandFilter','Brand',[['all','All brands'],...brands.map(name=>[name,name])],dsBrandFilter)+
       dsCombo('dsVendorFilter','Vendor',[['all','All vendors'],...vendors],dsVendorFilter)+
-    '</div>';
+    '</div>'+
+    '<div class="section-note" style="margin-top:8px">Period: '+dsEscape(period.from||'—')+' → '+dsEscape(period.to||'—')+' · '+dsNum(new Set(scopedRows.map(r=>r.date)).size)+' recorded days in scope. Missing dates are not treated as zero.</div>'+
+    (!scopedRows.length?'<div class="empty-state">No recorded Dedicated data for the selected period and filters.</div>':'');
 
-  // Historical waste trend has independent Brand + Item filters; not coupled
-  // to the daily operational table's Period filter.
+  // Waste trend shares the period/brand/vendor filters, with additional item filters.
   const wasteVendors=vendors.filter(([id])=>scopedItems.some(x=>String(x.vendorId)===id));
   if(dsWasteVendorFilter!=='all'&&!wasteVendors.some(([id])=>id===dsWasteVendorFilter))
     dsWasteVendorFilter='all';
@@ -332,12 +347,13 @@ function renderDedicatedSupply(){
     dsMetric('Impression window',dsEscape(dsTimeWindow(overallExposure,impressions)),'First to last impression bucket')+
     dsMetric('30m impression slots',dsTimeSlotCount(overallExposure,impressions),'Not continuous online time')+
     dsMetric('Conversion',conversion)+
-    dsMetric('Estimated waste',dsNum(waste))+
+    dsMetric('Waste',dsNum(waste),'Recorded or estimated by date')+
+    dsMetric('Allocated stock',dsNum(stock),'Sum of recorded product-days')+
     '</div>';
   html+='<div class="stat-row">'+
-    dsMetric('Orders MTD',dsNum(mtdOrders))+
-    dsMetric('Sold MTD',dsNum(mtdSold))+
-    dsMetric('Average rating',rating.avg===null?'—':rating.avg.toFixed(2))+
+    dsMetric('Orders MTD (snapshot)',dsNum(mtdOrders),'Current MainData')+
+    dsMetric('Sold MTD (snapshot)',dsNum(mtdSold),'Current MainData')+
+    dsMetric('Average rating (snapshot)',rating.avg===null?'—':rating.avg.toFixed(2))+
     '</div>';
 
   if(impressionAligned)html+='<div class="section-title" style="margin-top:20px">Impressions by time · '+dsEscape(impressionDate)+'</div>'+
@@ -345,9 +361,9 @@ function renderDedicatedSupply(){
       '<div class="chart-box" style="padding:18px"><div style="height:250px"><canvas id="dsImpressionByTime"></canvas></div></div>':
       '<div class="section-note">The half-hour impression chart requires a dashboard data refresh. First/last impression times are available in the tables.</div>')+
     '<div class="section-note" style="margin-top:8px">Counts are per 30-minute bucket. A gap without impressions does not prove a pack was unavailable.</div>';
-  const dailyCov=report.dates.length?report.dates[0]+' → '+report.dates[report.dates.length-1]:'—';
+  const dailyCov=(ds.daily?.days||[]).length?ds.daily.days[0]+' → '+ds.daily.days.at(-1):'—';
   html+='<div class="section-note" style="margin-top:8px;margin-bottom:18px">'+
-    'Daily orders/sold: ReportOrderDaily ('+dsEscape(dailyCov)+'). MTD: MainData.NewMonthPO/NewMonthPS. '+
+    'Period orders/sold/waste: Dedicated ledger ('+dsEscape(dailyCov)+'). MTD filter uses recorded current-month days through yesterday (Tehran); separate MTD snapshot: MainData.NewMonthPO/NewMonthPS. '+
     'Conversion = Orders / Impressions. Impression is a single undated yesterday snapshot, provisionally assigned to '+
     dsEscape(impressionDate||'unknown')+'; historical conversion is unavailable.</div>';
   if(rawQuality.length)html+='<div class="section-note" style="color:var(--warn)">Source warnings: '+dsEscape(rawQuality.slice(0,2).join(' | '))+'</div>';
@@ -358,11 +374,11 @@ function renderDedicatedSupply(){
     '<th>Vendor</th><th>Packs</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Observed window</th><th>30m slots</th><th>Conversion</th>'+
     '<th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Avg rating</th></tr></thead><tbody>'+
     groups.map(g=>'<tr><td>'+dsEscape(g.vendorName)+'</td><td>'+dsNum(g.packs.size)+'</td>'+
-      '<td>'+dsNum(g.orders)+'</td><td>'+dsNum(g.sold)+'</td>'+
+      '<td>'+dsNum(g.unknownOrders?null:g.orders)+'</td><td>'+dsNum(g.unknownSold?null:g.sold)+'</td>'+
       '<td>'+dsNum(g.impressionKnown?g.impressions:null)+'</td>'+ 
       '<td>'+dsEscape(dsTimeWindow(g.impressionExposure,g.impressionKnown?g.impressions:null))+'</td>'+ 
       '<td>'+dsTimeSlotCount(g.impressionExposure,g.impressionKnown?g.impressions:null)+'</td>'+
-      '<td>'+dsPct(g.impressionKnown?g.orders:null,g.impressionKnown?g.impressions:null)+'</td>'+
+      '<td>'+dsPct(g.impressionKnown&&!g.unknownOrders?g.orders:null,g.impressionKnown?g.impressions:null)+'</td>'+
       '<td>'+dsNum(g.unknownWaste?null:g.waste)+'</td><td>'+dsNum(g.mtdOrders)+'</td>'+
       '<td>'+dsNum(g.mtdSold)+'</td><td>'+(g.avgRate===null?'—':g.avgRate.toFixed(2))+'</td></tr>').join('')+
     '</tbody></table></div>';
@@ -404,7 +420,8 @@ function renderDedicatedSupply(){
 }
 document.getElementById('root').addEventListener('change',e=>{
   if(currentPanel!=='dedicatedSupply')return;
-  if(e.target.id==='dsReportDate'){dsReportDate=e.target.value;render();}
+  if(e.target.id==='dsReportDate'){dsReportDate=e.target.value;if(dsReportDate==='custom'&&!dsCustomDate)dsCustomDate=dsYesterdayTehran();render();}
+  if(e.target.id==='dsCustomDate'&&e.target.value){dsCustomDate=e.target.value;render();}
   if(e.target.id==='dsBrandFilter'){
     dsBrandFilter=e.target.value;
     dsVendorFilter='all';dsWasteVendorFilter='all';dsWasteItemFilter='all';
