@@ -1,4 +1,5 @@
 'use strict';
+const { estimateDatedStock } = require('./dedicated_history_sync');
 /**
  * Parse All_Done / ReportOrderDaily at Date × PackID × VendorID grain.
  * Positional columns are defined by the verified report header and
@@ -56,7 +57,7 @@ function parseReportOrderDaily(values, expectedPackIds) {
     latest:[...dates].sort().at(-1)||null,
   };
 }
-function enrichDedicatedReport(items, report) {
+function enrichDedicatedReport(items, report, schedule=new Map(), historyStock=new Map()) {
   if(!report||!Array.isArray(report.dates)||!report.dates.length)
     return {status:report?.status||'missing',source:report?.source||'All_Done / ReportOrderDaily',
       dates:[],latest:null,rows:[],byDate:[],issues:report?.issues||[]};
@@ -67,27 +68,30 @@ function enrichDedicatedReport(items, report) {
   for(const date of validDates) {
     for(const item of items) {
       const id=asId(item.productId),vid=asId(item.vendorId);
-      const entry=vid?keyed.get(date+'|'+id+'|'+vid):null;
+      const pack=asId(item.packId||item.productId);
+      const key=date+'|'+pack+'|'+vid;
+      const entry=vid?keyed.get(key):null;
       const missingMapping=item.matchStatus==='ambiguous';
       const orders=missingMapping?null:(entry?entry.orders:0);
       const sold=missingMapping?null:(entry?entry.sold:0);
-      const dailyStock=item.dailyStock;
+      const historical=historyStock.get(date+'|'+id+'|'+vid);
+      const dailyStock=schedule.get(key)??historical??null;
       const activeByOrder=orders!==null?orders>0:null;
-      const waste=orders===null||dailyStock===null ? null :
-        orders===0?0:Math.max(0,dailyStock-sold);
-      const overCapacity=orders>0 && dailyStock!==null && sold>dailyStock;
+      const estimate=orders===null||sold===null?{waste:null,over:false}:estimateDatedStock(orders,sold,dailyStock);
+      const waste=estimate.waste;
+      const overCapacity=estimate.over;
       if(overCapacity)excessCount++;
       byDate.push({date,packId:id,vendorId:vid,orders,sold,dailyStock,
         activeByOrder,waste,overCapacity,foundInReport:!!entry});
     }
   }
   const issues=[...(report.issues||[])];
-  if(excessCount)issues.push(excessCount+' product-days have sold quantity > DailyStock; estimated waste clamped to 0');
+  if(excessCount)issues.push(excessCount+' product-days have sold quantity > dated stock; estimated waste clamped to 0');
   return {
     status:report.status,source:report.source,
     dates:validDates,latest:report.latest,byDate,
     issues,duplicates:report.duplicates,invalid:report.invalid,
-    wasteMethod:'Assumption: Orders=0 => inactive, estimated waste=0; Orders>0 => max(0, DailyStock-Sold). This is unused contracted capacity, not proven physical spoilage.',
+    wasteMethod:'Inactive (Orders=Sold=0) => estimated waste=0; otherwise max(0, dated Stock_Schedule stock minus Sold). Missing dated stock stays unknown; older stored history is fallback. This estimates unused planned capacity, not physical spoilage.',
     excessCount,
   };
 }
