@@ -62,6 +62,8 @@ const COVERAGE_SHEET_NAMES = {
   coverageResult: 'CoverageResult',
 };
 
+// Lead Tracking is temporarily disabled pending redesign. Keep its code intact.
+const LEAD_TRACKING_ENABLED = false;
 const OUTPUT_PATH = path.join(__dirname, 'dashboard_data.json');
 
 // ============================================================
@@ -73,7 +75,7 @@ async function getSheetsClient() {
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
   const client = await auth.getClient();
-  return google.sheets({ version: 'v4', auth: client });
+  return installSheetReadGuard(google.sheets({ version: 'v4', auth: client }));
 }
 
 async function fetchOptionalSheetAsObjects(sheets, spreadsheetId, sheetName) {
@@ -91,7 +93,10 @@ async function fetchSheetAsObjects(sheets, spreadsheetId, sheetName) {
     range: sheetName,
     valueRenderOption: 'UNFORMATTED_VALUE',
   });
-  const rows = res.data.values || [];
+  return sheetRowsAsObjects(res.data.values || []);
+}
+
+function sheetRowsAsObjects(rows) {
   if (rows.length === 0) return [];
   const headers = rows[0];
   return rows.slice(1).map((row) => {
@@ -102,16 +107,60 @@ async function fetchSheetAsObjects(sheets, spreadsheetId, sheetName) {
 }
 
 
+// Fetch modest groups of whole tabs, preserving source row and tab order.
+async function fetchSheetsAsObjects(sheets, spreadsheetId, names, chunkSize = 5) {
+  const output = [];
+  for (let i = 0; i < names.length; i += chunkSize) {
+    const group = names.slice(i, i + chunkSize);
+    const ranges = group.map(name => "'" + String(name).replace(/'/g, "''") + "'");
+    const res = await sheets.spreadsheets.values.batchGet({
+      spreadsheetId, ranges, valueRenderOption: 'UNFORMATTED_VALUE',
+    });
+    const blocks = res.data.valueRanges || [];
+    if (blocks.length !== group.length) {
+      throw new Error('Incomplete Sheets batch response: ' + blocks.length + '/' + group.length);
+    }
+    output.push(...blocks.map(block => sheetRowsAsObjects(block.values || [])));
+  }
+  return output;
+}
+
+// Enforce one shared read queue for this refresh (including helper modules).
+// 1.25s between request starts leaves headroom below 60 reads/minute/user.
+// Retry reads only; do not blindly retry append/update operations.
+function installSheetReadGuard(sheets) {
+  let pending = Promise.resolve();
+  let nextStart = 0;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function wrap(target, method, label) {
+    const original = target[method].bind(target);
+    target[method] = (...args) => {
+      const job = pending.then(() => withSheetQuotaRetry(async () => {
+        await sleep(Math.max(0, nextStart - Date.now()));
+        nextStart = Date.now() + 1250;
+        return original(...args);
+      }, label));
+      // One failure must not permanently poison the queue.
+      pending = job.then(() => undefined, () => undefined);
+      return job;
+    };
+  }
+  wrap(sheets.spreadsheets, 'get', 'spreadsheet metadata');
+  wrap(sheets.spreadsheets.values, 'get', 'sheet values');
+  wrap(sheets.spreadsheets.values, 'batchGet', 'sheet batch values');
+  return sheets;
+}
+
 // Google Sheets applies read quotas per minute per service-account identity.
 // Retry only transient rate-limit failures (not permission/not-found errors).
 async function withSheetQuotaRetry(operation, label) {
-  const delays = [0, 2000, 4000, 8000, 16000, 32000];
+  const delays = [0, 2000, 4000, 8000, 16000, 32000, 64000];
   for (let attempt = 0; attempt < delays.length; attempt++) {
-    if (delays[attempt]) await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+    if (delays[attempt]) await new Promise(resolve => setTimeout(resolve, delays[attempt] + Math.floor(Math.random() * 1000)));
     try { return await operation(); }
     catch (error) {
       const message = String(error && error.message || error);
-      const code = Number(error && (error.code || error.response?.status));
+      const code = Number(error && (error.response?.status || error.code));
       const quota = code === 429 || /quota exceeded|rate limit exceeded|read requests per minute|userRateLimitExceeded|rateLimitExceeded/i.test(message);
       if (!quota || attempt === delays.length - 1) throw error;
       console.warn('  Sheets quota reached for ' + label + '; retry '
@@ -131,11 +180,11 @@ async function listSheetTitles(sheets, spreadsheetId) {
 async function fetchReportOrderDaily(sheets, spreadsheetId, packIds) {
   const tab=SHEET_NAMES.reportOrderDaily;
   const range=name=>"'"+tab+"'!"+name;
-  const res=await withSheetQuotaRetry(()=>sheets.spreadsheets.values.batchGet({
+  const res=await sheets.spreadsheets.values.batchGet({
     spreadsheetId,
     ranges:[range('A1:B'),range('F1:F'),range('O1:P')],
     valueRenderOption:'FORMATTED_VALUE',
-  }), 'ReportOrderDaily');
+  });
   const blocks=(res.data.valueRanges||[]).map(x=>x.values||[]);
   return parseReportOrderDaily(blocks,packIds);
 }
@@ -146,9 +195,9 @@ async function fetchReportOrderDaily(sheets, spreadsheetId, packIds) {
 // except for typed numeric / boolean fields and mapped legacy column names.
 async function hydrateDedicatedReportDetail(sheets, spreadsheetId, report, earliestHistoryDate, yesterday) {
   const tab="'"+SHEET_NAMES.reportOrderDaily.replace(/'/g,"''")+"'";
-  const head=await withSheetQuotaRetry(()=>sheets.spreadsheets.values.get({
+  const head=await sheets.spreadsheets.values.get({
     spreadsheetId,range:tab+'!A1:AZ1',valueRenderOption:'FORMATTED_VALUE'
-  }),'ReportOrderDaily full-detail headers');
+  });
   const headers=(head.data.values?.[0]||[]).map(v=>String(v||'').trim());
   const required={OrderDate:0,PackID:1,VendorID:5,TotalPackOrders:14,TotalPackSold:15};
   for(const [key,index] of Object.entries(required))
@@ -165,9 +214,9 @@ async function hydrateDedicatedReportDetail(sheets, spreadsheetId, report, earli
   for(let i=0;i<candidates.length;i+=chunkSize){
     const group=candidates.slice(i,i+chunkSize);
     const ranges=group.map(r=>tab+'!A'+r.sourceRow+':'+endCol+r.sourceRow);
-    const res=await withSheetQuotaRetry(()=>sheets.spreadsheets.values.batchGet({
+    const res=await sheets.spreadsheets.values.batchGet({
       spreadsheetId,ranges,valueRenderOption:'FORMATTED_VALUE'
-    }), 'ReportOrderDaily full-detail batch '+(1+Math.floor(i/chunkSize)));
+    });
     const blocks=res.data.valueRanges||[];
     if(blocks.length!==group.length)
       throw Error('ReportOrderDaily detail ranges incomplete ('+blocks.length+'/'+group.length+')');
@@ -459,9 +508,8 @@ async function main() {
   const impressionPackIds = new Set(impressionRows.map((r) => String(r.PackID)));
 
   console.log('Fetching CityCoverage, CoverageResult (Coverage Model sheet)…');
-  const [cityCoverageRaw, coverageResultRaw] = await Promise.all([
-    fetchSheetAsObjects(sheets, COVERAGE_SPREADSHEET_ID, COVERAGE_SHEET_NAMES.cityCoverage),
-    fetchSheetAsObjects(sheets, COVERAGE_SPREADSHEET_ID, COVERAGE_SHEET_NAMES.coverageResult),
+  const [cityCoverageRaw, coverageResultRaw] = await fetchSheetsAsObjects(sheets, COVERAGE_SPREADSHEET_ID, [
+    COVERAGE_SHEET_NAMES.cityCoverage, COVERAGE_SHEET_NAMES.coverageResult,
   ]);
   console.log(`  CityCoverage: ${cityCoverageRaw.length} rows`);
   console.log(`  CoverageResult: ${coverageResultRaw.length} rows`);
@@ -483,9 +531,7 @@ async function main() {
         console.log('  Skipped — no date-named tabs (YYYY-MM-DD) found in the Delivery sheet.');
       } else {
         const keptDates = deliveryDateTabs.slice(-DELIVERY_DAYS_KEPT);
-        const deliveryRawByDate = await Promise.all(
-          keptDates.map((date) => fetchSheetAsObjects(sheets, DELIVERY_SPREADSHEET_ID, date))
-        );
+        const deliveryRawByDate = await fetchSheetsAsObjects(sheets, DELIVERY_SPREADSHEET_ID, keptDates, 5);
         const byDate = {};
         keptDates.forEach((date, i) => {
           console.log(`  Delivery (${date}): ${deliveryRawByDate[i].length} rows`);
@@ -509,7 +555,7 @@ async function main() {
     } else {
       const titles = await listSheetTitles(sheets, COVERAGE_HISTORY_SPREADSHEET_ID);
       const dateTabs = titles.filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t)).sort().slice(-COVERAGE_HISTORY_DAYS_KEPT);
-      const rowsList = await Promise.all(dateTabs.map((d) => fetchSheetAsObjects(sheets, COVERAGE_HISTORY_SPREADSHEET_ID, d)));
+      const rowsList = await fetchSheetsAsObjects(sheets, COVERAGE_HISTORY_SPREADSHEET_ID, dateTabs, 10);
       const rowsByDate = {};
       dateTabs.forEach((d, i) => { rowsByDate[d] = rowsList[i]; });
       coverageHistoryOutput = buildCoverageHistory(rowsByDate);
@@ -521,39 +567,43 @@ async function main() {
     console.log(`  Skipped — could not read the Coverage history sheet (${err.message}). Share it with the service account as Viewer and set COVERAGE_HISTORY_SPREADSHEET_ID in config.local.js.`);
   }
 
-  console.log('Fetching Leads (Lead Pool tabs) + local Daily Jira file…');
   let leadsOutput = null;
-  try {
-    if (LEADS_SPREADSHEET_ID === 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE') {
-      console.log('  Skipped — LEADS_SPREADSHEET_ID not configured yet (see config.local.js.example).');
-    } else {
-      const titles = await listSheetTitles(sheets, LEADS_SPREADSHEET_ID);
-      const poolTabs = titles.filter((t) => /^lead pool\s*\(.+\)$/i.test(t.trim()));
-      const [poolRows, overviewRows] = await Promise.all([
-        Promise.all(poolTabs.map((t) => fetchSheetAsObjects(sheets, LEADS_SPREADSHEET_ID, t))),
-        titles.includes('Overview') ? fetchSheetAsObjects(sheets, LEADS_SPREADSHEET_ID, 'Overview') : [],
-      ]);
-      const daily = readDailyJiraFile(__dirname);
-      console.log(daily.rows
-        ? `  Daily Jira file: ${daily.file} (${daily.rows.length} issues, saved ${daily.modifiedAt.slice(0, 16).replace('T', ' ')} UTC)`
-        : `  WARNING — Daily Jira file not used: ${daily.error}`);
-      leadsOutput = buildLeadsModule({
-        leadPools: poolTabs.map((t, i) => ({ title: t, rows: poolRows[i] })),
-        daily,
-        mainRows: mainRaw,
-        overviewRows,
-      });
-      if (leadsOutput) {
-        for (const k of leadsOutput.months) {
-          const vs = leadsOutput.byMonth[k].vendors;
-          console.log(`  Leads ${k}: ${vs.length} vendors, ${vs.filter((v) => v.done).length} Done`);
-        }
+  if (LEAD_TRACKING_ENABLED) {
+    console.log('Fetching Leads (Lead Pool tabs) + local Daily Jira file…');
+    try {
+      if (LEADS_SPREADSHEET_ID === 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE') {
+        console.log('  Skipped — LEADS_SPREADSHEET_ID not configured yet (see config.local.js.example).');
       } else {
-        console.log('  Skipped — no "Lead Pool (<Month>)" tab found.');
+        const titles = await listSheetTitles(sheets, LEADS_SPREADSHEET_ID);
+        const poolTabs = titles.filter((t) => /^lead pool\s*\(.+\)$/i.test(t.trim()));
+        const [poolRows, overviewRows] = await Promise.all([
+          Promise.all(poolTabs.map((t) => fetchSheetAsObjects(sheets, LEADS_SPREADSHEET_ID, t))),
+          titles.includes('Overview') ? fetchSheetAsObjects(sheets, LEADS_SPREADSHEET_ID, 'Overview') : [],
+        ]);
+        const daily = readDailyJiraFile(__dirname);
+        console.log(daily.rows
+          ? `  Daily Jira file: ${daily.file} (${daily.rows.length} issues, saved ${daily.modifiedAt.slice(0, 16).replace('T', ' ')} UTC)`
+          : `  WARNING — Daily Jira file not used: ${daily.error}`);
+        leadsOutput = buildLeadsModule({
+          leadPools: poolTabs.map((t, i) => ({ title: t, rows: poolRows[i] })),
+          daily,
+          mainRows: mainRaw,
+          overviewRows,
+        });
+        if (leadsOutput) {
+          for (const k of leadsOutput.months) {
+            const vs = leadsOutput.byMonth[k].vendors;
+            console.log(`  Leads ${k}: ${vs.length} vendors, ${vs.filter((v) => v.done).length} Done`);
+          }
+        } else {
+          console.log('  Skipped — no "Lead Pool (<Month>)" tab found.');
+        }
       }
+    } catch (err) {
+      console.log(`  Skipped — could not read the Leads sheet (${err.message}). Share it with the service account as Viewer and set LEADS_SPREADSHEET_ID in config.local.js.`);
     }
-  } catch (err) {
-    console.log(`  Skipped — could not read the Leads sheet (${err.message}). Share it with the service account as Viewer and set LEADS_SPREADSHEET_ID in config.local.js.`);
+  } else {
+    console.log('Lead Tracking disabled — skipping Lead Pool and Daily Jira.');
   }
 
   // ---- DEDICATED SUPPLY: first-tab Product IDs + optional product-level ledger ----
@@ -563,10 +613,10 @@ async function main() {
   let dsSourceStatus = 'not_configured', dsSourceError = '';
   if (DEDICATED_SUPPLY_SPREADSHEET_ID) {
     try {
-      const dsMetadata = await withSheetQuotaRetry(() => sheets.spreadsheets.get({
+      const dsMetadata = await sheets.spreadsheets.get({
         spreadsheetId: DEDICATED_SUPPLY_SPREADSHEET_ID,
         fields: 'sheets(properties(title,index,hidden,sheetType,sheetId,gridProperties(columnCount)))',
-      }), 'Dedicated metadata');
+      });
       const dsTabs = (dsMetadata.data.sheets || []).map(s => s.properties)
         .filter(p => !p.hidden && (!p.sheetType || p.sheetType === 'GRID'))
         .sort((a,b) => a.index - b.index);
@@ -576,11 +626,11 @@ async function main() {
       const dedicatedTab = dsTabs.find(p => p.title === 'Dedicated');
       if (!dedicatedTab) throw new Error('Dedicated tab is missing');
       dsSourceTab = dedicatedTab.title;
-      const dsGridResponse = await withSheetQuotaRetry(() => sheets.spreadsheets.values.get({
+      const dsGridResponse = await sheets.spreadsheets.values.get({
         spreadsheetId: DEDICATED_SUPPLY_SPREADSHEET_ID,
         range: sheetRange(dsSourceTab),
         valueRenderOption: 'FORMATTED_VALUE',
-      }), 'Dedicated rows');
+      });
       dsIdGrid = dsGridResponse.data.values || [];
       // Detect the actual history tab by its header, not only by tab name.
       // Never select the Dedicated product list or the Force tab.
