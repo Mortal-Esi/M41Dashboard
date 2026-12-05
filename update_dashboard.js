@@ -206,8 +206,8 @@ async function hydrateDedicatedReportDetail(sheets, spreadsheetId, report, earli
   report.fields=headers;
   const colName=n=>{let t='';for(let k=n+1;k;k=Math.floor((k-1)/26))t=String.fromCharCode(65+(k-1)%26)+t;return t;};
   const endCol=colName(headers.length-1);
-  // History is append-only; only fetch full fields for observed product-days
-  // after the earliest recorded Dedicated date, never unrelated vendor data.
+  // Fetch full fields for the observable archive window (backfill + upsert),
+  // never unrelated vendor data or future dates.
   const candidates=report.rows.filter(r=>r.sourceRow&&r.date<=yesterday&&
     (!earliestHistoryDate||r.date>=earliestHistoryDate));
   const chunkSize=90;
@@ -226,8 +226,8 @@ async function hydrateDedicatedReportDetail(sheets, spreadsheetId, report, earli
       if(String(details.OrderDate).trim()!==entry.date||
          String(details.PackID).trim()!==entry.packId||
          String(details.VendorID).trim()!==entry.vendorId||
-         Number(details.TotalPackOrders)!==entry.orders||
-         Number(details.TotalPackSold)!==entry.sold)
+         Number(String(details.TotalPackOrders).replace(/,/g,''))!==entry.orders||
+         Number(String(details.TotalPackSold).replace(/,/g,''))!==entry.sold)
         throw Error('ReportOrderDaily changed during refresh at source row '+entry.sourceRow);
       entry.details=details;
     }
@@ -1475,7 +1475,7 @@ async function main() {
       // belongs to exactly one tracked vendor, so Brand filtering remains valid.
       const owners=new Map();
       for(const item of dedicatedSupply.items){
-        if(item.matchStatus!=='matched')continue;
+        if(item.matchStatus!=='matched'&&!item.archiveEligible)continue;
         const p=String(item.productId);
         if(!owners.has(p))owners.set(p,new Set());
         owners.get(p).add(String(item.vendorId));
@@ -1486,10 +1486,12 @@ async function main() {
         if(candidates?.size===1)entry.vendorId=[...candidates][0];
       }
       dedicatedSupply.historySync={status:'ok',tab:updated.title,
-        appendedRows:updated.added,repairedRows:updated.repairedRows,asOf:dedicatedSupply.impressionSnapshotDate,
-        issues:updated.quality};
+        appendedRows:updated.added,repairedRows:updated.repairedRows,
+        asOf:dedicatedSupply.daily.latest||null,
+        sourceThrough:dailyReport.dates.filter(d=>d<=dedicatedSupply.impressionSnapshotDate).at(-1)||null,
+        cutoffDate:dedicatedSupply.impressionSnapshotDate,issues:updated.quality};
       console.log('  Dedicated history: '+updated.added+' new rows appended to '+updated.title+
-        '; '+updated.repairedRows+' estimated rows reconciled; '+dedicatedSupply.daily.rows.length+' historical rows in dashboard');
+        '; '+updated.repairedRows+' existing rows reconciled; '+dedicatedSupply.daily.rows.length+' historical rows in dashboard');
       console.log('  Dedicated daily report: '+dailyReport.dates.length+' dates, '+
         dailyReport.rows.length+' matching pack/date/vendor rows');
     } catch(error) {
