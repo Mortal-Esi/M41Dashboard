@@ -42,6 +42,8 @@ function readProductIds(grid) {
   const vendorIdCol = headIndex >= 0 ? headerIndex('VendorID') : -1;
   const titleCol = headIndex >= 0 ? headerIndex('full_title') : -1;
   const stockCol = headIndex >= 0 ? headerIndex('DailyStock') : -1;
+  const startCol = headIndex >= 0 ? headerIndex('DedicatedStartDate') : -1;
+  const explicitPackIds = normalize(header)==='packid';
   const ids = [], records = [];
   let missingStock = 0;
   const seen = new Set();
@@ -57,7 +59,8 @@ function readProductIds(grid) {
     if (dailyStock === null) missingStock++;
     records.push({id, vendorId:vendorIdCol>=0 ? idOf(row[vendorIdCol]) : '',
       vendorName:vendorCol>=0 ? textOf(row[vendorCol]) : '',
-      title:titleCol>=0 ? textOf(row[titleCol]) : '', dailyStock});
+      title:titleCol>=0 ? textOf(row[titleCol]) : '', dailyStock, explicitPackIds,
+      dedicatedStartDate:startCol>=0 ? textOf(row[startCol]) : ''});
   }
   return {ids, duplicates, header, invalidRows, records, missingStock};
 }
@@ -182,15 +185,29 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
   }
   const items = parsed.records.map(source => {
     const id = source.id;
-    let matchedBy = 'ProductID';
-    let matches = productMap.get(id) || [];
-    if (!matches.length) { matches=packMap.get(id)||[]; matchedBy='PackID (unverified equivalence)'; }
-    if (source.vendorId) matches = matches.filter(r => idOf(r.VendorID) === source.vendorId);
+    const forVendor=rows=>(rows||[]).filter(r=>!source.vendorId||idOf(r.VendorID)===source.vendorId);
+    let matchedBy=source.explicitPackIds?'PackID':'ProductID';
+    let matches=forVendor(source.explicitPackIds?packMap.get(id):productMap.get(id));
+    if(!matches.length&&!source.explicitPackIds){matches=forVendor(packMap.get(id));matchedBy='PackID (unverified equivalence)';}
+    const archiveIdentity={
+      productId:id,packId:source.explicitPackIds?id:null,vendorId:source.vendorId||null,
+      archiveEligible:!!(source.explicitPackIds&&source.vendorId),
+      dedicatedStartDate:source.dedicatedStartDate||null,
+      title:source.title||null,vendorName:source.vendorName||null,dailyStock:source.dailyStock,
+    };
     const vendorIds = new Set(matches.map(r=>idOf(r.VendorID)));
     if (vendorIds.size>1 || matches.some(r=>idOf(r.VendorID)==='')) {
-      return {productId:id, matchStatus:'ambiguous', matchedBy, vendorId:source.vendorId||null, title:source.title||null, vendorName:source.vendorName||null, dailyStock:source.dailyStock};
+      return {...archiveIdentity,matchStatus:'ambiguous',matchedBy};
     }
-    if (!matches.length) return {productId:id, matchStatus:'not_found', matchedBy:null, vendorId:source.vendorId||null, title:source.title||null, vendorName:source.vendorName||null, dailyStock:source.dailyStock};
+    if (!matches.length) {
+      // The Dedicated list supplies the authoritative PackID/vendor pair.
+      // An absent MainData row does not invalidate historical orders or exposure.
+      const seenSlots=archiveIdentity.packId&&bucketsByPack.has(id)?bucketsByPack.get(id).slice():null;
+      return {...archiveIdentity,matchStatus:'not_found',matchedBy:null,
+        active:null,rate:null,mtdOrders:null,mtdSold:null,
+        impressionsYesterday:archiveIdentity.packId&&impressionByPack.has(id)?impressionByPack.get(id):null,
+        impressionBySlot:seenSlots,observedExposure:seenSlots?observedExposure(seenSlots,impressionSlots):null};
+    }
     const r=matches[0], vendorId=idOf(r.VendorID), packId=idOf(r.PackID);
     const isActive = Number(r.Activity)===1 && Number(r.Deleted || 0)===0;
     const price=numberOf(r.price), discountRatio=numberOf(r.DiscountSFRatio);
@@ -205,6 +222,7 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
     const seenWindow=seenSlots ? observedExposure(seenSlots, impressionSlots) : null;
     return {
       productId:id, packId, matchStatus:'matched', matchedBy, dailyStock:source.dailyStock,
+      archiveEligible:!!(packId&&vendorId), dedicatedStartDate:source.dedicatedStartDate||null,
       vendorId, vendorName:textOf(r.Title), title:textOf(r.full_title), city:textOf(r.City),
       area:areaByVendor.get(vendorId)||'Unknown', tier:textOf(r.VendorTier),
       kitchen:Number(r.Kitchen)===1, active:isActive, price, rate,
@@ -225,7 +243,7 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
   // Historical sheets may have omitted VendorID when ProductID was unique.
   // Use only an unambiguous mapping, never an arbitrary vendor guess.
   const ownerByProduct=new Map();
-  for(const item of matched){
+  for(const item of items.filter(x=>x.matchStatus==='matched'||x.archiveEligible)){
     if(!ownerByProduct.has(item.productId))ownerByProduct.set(item.productId,new Set());
     ownerByProduct.get(item.productId).add(String(item.vendorId));
   }
@@ -238,7 +256,7 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
     status:parsed.ids.length ? 'ok' : 'empty_ids',
     sourceTab, idHeader:parsed.header, duplicates:parsed.duplicates, invalidIds:parsed.invalidRows,
     missingStock:parsed.missingStock,
-    idMappingNote:'ProductID joined to MainData.ProductID if present; fallback to MainData.PackID is unverified.',
+    idMappingNote:'Explicit Dedicated PackID/vendor pairs remain archivable without MainData; legacy ProductID mappings require a match.',
     items, daily,
     impressionSlots:Array.isArray(impressionSlots)?impressionSlots.slice():null,
     summary:{
