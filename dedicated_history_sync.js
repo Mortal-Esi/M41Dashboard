@@ -308,6 +308,44 @@ async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday,s
     spreadsheetId,range:tab+'!A:'+colName(plan.header.length-1),
     valueInputOption:'RAW',insertDataOption:'INSERT_ROWS',
     requestBody:{values:plan.additions}});
+  // Keep the archive in reverse chronological order after every refresh.
+  // Dates in this ledger are stored as text (M/D/YYYY), so sort using a temporary
+  // numeric date key rather than relying on lexicographic text sorting.
+  const beforeSort=await sheets.spreadsheets.values.get({
+    spreadsheetId,range:tab,valueRenderOption:'FORMATTED_VALUE'});
+  const sortGrid=beforeSort.data.values||[];
+  if(sortGrid.length>1){
+    if(!Number.isInteger(history.sheetId))throw Error('Dedicated history sheetId unavailable; refusing to sort');
+    const sortCols=cols(sortGrid[0]||[]);
+    if(sortCols.date<0)throw Error('Dedicated history OrderDate column missing; refusing to sort');
+    const sortRows=sortGrid.slice(1);
+    const sortSerials=sortRows.map((row,index)=>{
+      if(!row.some(x=>val(x)))return 0;
+      const iso=dateOf(row[sortCols.date]);
+      if(!iso)throw Error('Invalid OrderDate in Dedicated history row '+(index+2)+'; refusing to sort');
+      const [year,month,day]=iso.split('-').map(Number);
+      return Math.floor(Date.UTC(year,month-1,day)/86400000)+25569;
+    });
+    const sortWidth=Math.max(plan.header.length,(sortGrid[0]||[]).length);
+    await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests:[
+      {insertDimension:{range:{sheetId:history.sheetId,dimension:'COLUMNS',
+        startIndex:sortWidth,endIndex:sortWidth+1},inheritFromBefore:true}},
+      {updateCells:{
+        range:{sheetId:history.sheetId,startRowIndex:1,endRowIndex:sortRows.length+1,
+          startColumnIndex:sortWidth,endColumnIndex:sortWidth+1},
+        rows:sortSerials.map(n=>({values:[{userEnteredValue:{numberValue:n}}]})),
+        fields:'userEnteredValue'
+      }},
+      {sortRange:{
+        range:{sheetId:history.sheetId,startRowIndex:1,endRowIndex:sortRows.length+1,
+          startColumnIndex:0,endColumnIndex:sortWidth+1},
+        sortSpecs:[{dimensionIndex:sortWidth,sortOrder:'DESCENDING'}]
+      }},
+      {deleteDimension:{range:{sheetId:history.sheetId,dimension:'COLUMNS',
+        startIndex:sortWidth,endIndex:sortWidth+1}}}
+    ]}});
+  }
+  console.log('  Dedicated history sorted newest first');
   // Always re-read to ensure the encrypted dashboard uses the same committed ledger.
   const refreshed=await sheets.spreadsheets.values.get({
     spreadsheetId,range:tab,valueRenderOption:'FORMATTED_VALUE'});
