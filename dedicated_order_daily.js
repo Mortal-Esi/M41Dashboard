@@ -71,9 +71,9 @@ function enrichDedicatedReport(items, report, schedule=new Map(), historyStock=n
       const pack=asId(item.packId||item.productId);
       const key=date+'|'+pack+'|'+vid;
       const entry=vid?keyed.get(key):null;
-      const missingMapping=item.matchStatus==='ambiguous';
-      const orders=missingMapping?null:(entry?entry.orders:0);
-      const sold=missingMapping?null:(entry?entry.sold:0);
+      const missingMapping=!vid||(item.matchStatus==='ambiguous'&&!item.archiveEligible);
+      const orders=missingMapping||!entry?null:entry.orders;
+      const sold=missingMapping||!entry?null:entry.sold;
       const historical=historyStock.get(date+'|'+id+'|'+vid);
       const dailyStock=schedule.get(key)??historical??null;
       const activeByOrder=orders!==null?orders>0:null;
@@ -91,7 +91,7 @@ function enrichDedicatedReport(items, report, schedule=new Map(), historyStock=n
     status:report.status,source:report.source,
     dates:validDates,latest:report.latest,byDate,
     issues,duplicates:report.duplicates,invalid:report.invalid,
-    wasteMethod:'Inactive (Orders=Sold=0) => estimated waste=0; otherwise max(0, dated Stock_Schedule stock minus Sold). Missing dated stock stays unknown; older stored history is fallback. This estimates unused planned capacity, not physical spoilage.',
+    wasteMethod:'Reported inactive rows (Orders=Sold=0) => estimated waste=0; otherwise max(0, dated Stock_Schedule stock minus Sold). Missing source rows or dated stock stay unknown; older stored history is fallback. Estimated waste is not a measured physical count.',
     excessCount,
   };
 }
