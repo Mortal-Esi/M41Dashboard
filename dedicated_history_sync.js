@@ -1,6 +1,6 @@
 'use strict';
-// Append missing ReportOrderDaily product-days to the existing Dedicated history tab.
-// Recorded historical observations are never overwritten; estimates can be reconciled to the dated schedule.
+// Upsert ReportOrderDaily orders/sold by date, pack and vendor; preserve manually recorded stock/waste.
+// Backfill observable gaps and reconcile estimates against the dated schedule.
 // ReportOrderDaily does NOT provide
 // physical stock or waste; recent rows therefore carry an explicit estimate label.
 const norm=x=>String(x==null?'':x).trim().toLowerCase().replace(/[\s_\-]/g,'');
@@ -109,107 +109,165 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
     }
     detailDestinations.push({source:name,destination});
   }
+  // Match archive keys to the explicitly tracked pack/vendor pair, even when
+  // MainData no longer contains that pack. Never infer a different vendor.
   const mapped=new Map(), mappingById=new Map();
   for(const item of items||[]){
-    if(item.matchStatus!=='matched'||!item.vendorId||!item.packId)continue;
+    if((item.matchStatus!=='matched'&&!item.archiveEligible)||!item.vendorId||!item.packId)continue;
     const target=id(item.productId),pack=id(item.packId),vid=id(item.vendorId);
-    const key=pack+'|'+vid;
-    mapped.set(key,item);
+    mapped.set(pack+'|'+vid,item);
     if(!mappingById.has(target))mappingById.set(target,new Set());
     mappingById.get(target).add(vid);
   }
-  const existing=new Set(), latestByItem=new Map(), repairs=[], quality=[];
-  let latestHistoryDate='';
+  const existing=new Map(), firstByItem=new Map(), manualFirstByItem=new Map(), repairs=[], quality=[];
+  let earliestHistoryDate='';
+  const auto=row=>/^ReportOrderDaily\b/i.test(val(row[c.source]));
+  const remember=(map,key,date)=>{if(!map.has(key)||date<map.get(key))map.set(key,date);};
   for(let i=1;i<grid.length;i++){
     const row=grid[i]||[];
     if(!row.some(x=>val(x)))continue;
-    const date=dateOf(row[c.date]);
-    const product=id(row[c.id]);
-    if(!date||!product)throw Error('Invalid date/product in Dedicated historical row '+(i+1)+'; not safe to deduplicate');
-    const vendors=mappingById.get(product);
-    const vid=c.vendor>=0?id(row[c.vendor]):'';
+    const date=dateOf(row[c.date]), product=id(row[c.id]);
+    if(!date||!product)throw Error('Invalid date/product in Dedicated historical row '+(i+1));
+    if(!earliestHistoryDate||date<earliestHistoryDate)earliestHistoryDate=date;
+    const vendors=mappingById.get(product), vid=c.vendor>=0?id(row[c.vendor]):'';
     const resolvedVid=vid||(vendors?.size===1?[...vendors][0]:'');
-    if(vid)existing.add(date+'|'+product+'|'+vid);
-    else if(resolvedVid)existing.add(date+'|'+product+'|'+resolvedVid);
-    else existing.add(date+'|'+product+'|*');
-    if(date>latestHistoryDate)latestHistoryDate=date;
+    const key=date+'|'+product+'|'+(resolvedVid||'*');
+    if(existing.has(key))throw Error('Duplicate Dedicated history key: '+key+'; reconcile before syncing');
+    existing.set(key,{row,index:i+1});
     if(resolvedVid){
-      // Only correct imported estimates with an exact scheduled date. Preserve manually recorded history.
-      const item=items.find(x=>id(x.productId)===product&&id(x.vendorId)===resolvedVid&&x.matchStatus==='matched');
-      const scheduleKey=date+'|'+id(item?.packId)+'|'+resolvedVid;
-      if(date<=yesterday&&item&&schedule.has(scheduleKey)&&/^ReportOrderDaily\b/i.test(val(row[c.source]))){
-        const orders=number(row[c.orders]),sold=number(row[c.sold]);
-        if(orders!==null&&sold!==null){
-          const estimate=estimateDatedStock(orders,sold,schedule.get(scheduleKey));
-          if(estimate.over)quality.push(scheduleKey+' sold exceeds dated planned stock');
-          const fields=[[c.stock,estimate.stock],[c.waste,estimate.waste],[c.source,estimate.source]];
-          for(const [column,value] of fields)if(val(row[column])!==val(value))repairs.push({row:i+1,column,value:value===null?'':value});
-        }
-      }
       const itemKey=product+'|'+resolvedVid;
-      if(date>(latestByItem.get(itemKey)||''))latestByItem.set(itemKey,date);
+      remember(firstByItem,itemKey,date);
+      if(!auto(row))remember(manualFirstByItem,itemKey,date);
     }
   }
-  const sorted=(report.rows||[]).filter(x=>x.date<=yesterday).sort((a,b)=>a.date.localeCompare(b.date)||a.packId.localeCompare(b.packId)||a.vendorId.localeCompare(b.vendorId));
+  const sorted=(report.rows||[]).filter(x=>x.date<=yesterday&&(!earliestHistoryDate||x.date>=earliestHistoryDate))
+    .sort((a,b)=>a.date.localeCompare(b.date)||a.packId.localeCompare(b.packId)||a.vendorId.localeCompare(b.vendorId));
+  const observedFirstByItem=new Map(), startByItem=new Map();
+  for(const row of sorted){
+    const item=mapped.get(id(row.packId)+'|'+id(row.vendorId));
+    if(item&&(Number(row.orders)>0||Number(row.sold)>0))
+      remember(observedFirstByItem,id(item.productId)+'|'+id(item.vendorId),row.date);
+  }
+  for(const item of mapped.values()){
+    const k=id(item.productId)+'|'+id(item.vendorId);
+    const explicit=val(item.dedicatedStartDate);
+    if(explicit&&!dateOf(explicit))throw Error('Invalid DedicatedStartDate for '+k);
+    const manual=manualFirstByItem.get(k), previous=firstByItem.get(k), observed=observedFirstByItem.get(k);
+    // An explicit launch date takes precedence. Manual history anchors known
+    // starts; newly tracked/import-only packs may backfill observed report rows
+    // within the existing Dedicated archive window. Never invent zero days.
+    const inferred=[previous,observed].filter(Boolean).sort()[0];
+    const start=explicit?dateOf(explicit):(manual||inferred);
+    if(start)startByItem.set(k,start);
+    if(!explicit&&!manual&&observed&&(!previous||observed<previous))
+      quality.push(k+' backfill start inferred from observed report activity; set DedicatedStartDate if needed');
+  }
+  const numericSource=new Set(['Rate','Kitchen','CityID','MarketingAreaID',
+    'LunchOrders','DinnerOrders','IraniOrdersArea','FastFoodOrdersArea','TotalOrdersArea']);
+  const boolSource=new Set(['TopPack','TopAreas']);
+  const canonical=new Set(['OrderDate','PackID','VendorID','TotalPackOrders','TotalPackSold']);
   const additions=[];
+  const repairedCells=new Map();
+  const repair=(entry,column,value)=>{
+    if(column<0)return;
+    const v=value===null?'':value;
+    if(val(entry.row[column])!==val(v))repairedCells.set(entry.index+'|'+column,{row:entry.index,column,value:v});
+  };
+  function sourceValue(source,raw,key){
+    const value=val(raw);
+    if(value==='')return '';
+    if(numericSource.has(source)){
+      const n=Number(value.replace(/,/g,''));
+      if(!Number.isFinite(n))throw Error('Invalid '+source+' value for '+key);
+      return n;
+    }
+    if(boolSource.has(source)&&/^(TRUE|FALSE)$/i.test(value))return value.toUpperCase()==='TRUE';
+    return value;
+  }
   for(const row of sorted){
     const item=mapped.get(id(row.packId)+'|'+id(row.vendorId));
     if(!item)continue;
     const product=id(item.productId),vid=id(item.vendorId);
     const key=row.date+'|'+product+'|'+vid;
-    // This job extends the recorded history; it must not fabricate a
-    // pre-launch period or backfill older, non-dedicated sales.
-    const baseline=latestByItem.get(product+'|'+vid)||latestHistoryDate;
-    if(baseline&&row.date<=baseline)continue;
-    if(existing.has(key)||existing.has(row.date+'|'+product+'|*'))continue;
+    const itemKey=product+'|'+vid;
+    const existingEntry=existing.get(key);
+    if(!existingEntry&&existing.has(row.date+'|'+product+'|*')){
+      quality.push(key+' ambiguous existing row without VendorID; skipped');continue;
+    }
+    const baseline=startByItem.get(itemKey);
+    if(!existingEntry&&(!baseline||row.date<baseline))continue;
     if(c.vendor<0&&(mappingById.get(product)?.size||0)>1)
       throw Error('Historical ledger lacks VendorID but ProductID maps to multiple vendors: '+product);
     const orders=number(row.orders),sold=number(row.sold);
     if(orders===null||sold===null)throw Error('Invalid ReportOrderDaily values for '+key);
-    const capacity=schedule.get(row.date+'|'+id(item.packId)+'|'+vid)??null;
-    const estimate=estimateDatedStock(orders,sold,capacity);
-    if(estimate.over)quality.push(key+' sold exceeds dated planned stock; waste clamped to 0');
-    if(estimate.stock===null)quality.push(key+' missing dated Stock_Schedule entry');
     if(!row.details||!report.fields.every(name=>Object.prototype.hasOwnProperty.call(row.details,name)))
       throw Error('Incomplete ReportOrderDaily detail for '+key+'; no partial row will be appended');
+    const scheduleKey=row.date+'|'+id(item.packId)+'|'+vid;
+    let capacity=schedule.get(scheduleKey)??null;
+    // Keep an older scheduled estimate if the schedule has been pruned.
+    if(capacity===null&&existingEntry&&/Stock_Schedule/i.test(val(existingEntry.row[c.source])))
+      capacity=number(existingEntry.row[c.stock]);
+    const estimate=estimateDatedStock(orders,sold,capacity);
+    if(existingEntry){
+      const e=existingEntry;
+      // The exact dated source row is authoritative for orders/sold.
+      repair(e,c.orders,orders);repair(e,c.sold,sold);
+      if(c.vendor>=0&&!id(e.row[c.vendor]))repair(e,c.vendor,vid);
+      if(auto(e.row)){
+        repair(e,c.stock,estimate.stock);repair(e,c.waste,estimate.waste);repair(e,c.source,estimate.source);
+        if(estimate.over)quality.push(key+' sold exceeds dated planned stock');
+        if(estimate.stock===null)quality.push(key+' missing dated Stock_Schedule entry');
+      }else{
+        const stock=number(e.row[c.stock]),waste=number(e.row[c.waste]);
+        if(stock!==null&&waste!==null&&sold+waste>stock+0.001)
+          quality.push(key+' updated source sold conflicts with recorded stock/waste; recorded values retained');
+      }
+      for(const {source,destination} of detailDestinations){
+        if(canonical.has(source))continue;
+        const v=sourceValue(source,row.details[source],key);
+        // Keep manually recorded descriptions/ratings if already populated.
+        if(v!==''&&(auto(e.row)||val(e.row[destination])===''))repair(e,destination,v);
+      }
+      continue;
+    }
+    if(estimate.over)quality.push(key+' sold exceeds dated planned stock; waste clamped to 0');
+    if(estimate.stock===null)quality.push(key+' missing dated Stock_Schedule entry');
     const cells=Array(header.length).fill('');
-    // Match the existing historical ledger's date text (M/D/YYYY).
     const [yyyy,mm,dd]=row.date.split('-');
     cells[c.date]=Number(mm)+'/'+Number(dd)+'/'+yyyy;
     cells[c.id]=product;
     if(c.vendor>=0)cells[c.vendor]=vid;
     if(c.packName>=0)cells[c.packName]=val(item.title);
     if(c.vendorName>=0)cells[c.vendorName]=val(item.vendorName);
-    cells[c.orders]=orders;
-    cells[c.sold]=sold;
+    cells[c.orders]=orders;cells[c.sold]=sold;
     cells[c.waste]=estimate.waste===null?'':estimate.waste;
     cells[c.stock]=estimate.stock===null?'':estimate.stock;
     cells[c.source]=estimate.source;
-    // Full daily source detail: 23 current columns, and future added
-    // nonempty headers, with original source types preserved where useful.
-    const numericSource=new Set(['Rate','Kitchen','CityID','MarketingAreaID',
-      'LunchOrders','DinnerOrders','IraniOrdersArea','FastFoodOrdersArea',
-      'TotalOrdersArea']);
-    const boolSource=new Set(['TopPack','TopAreas']);
-    const canonical=new Set(['OrderDate','PackID','VendorID','TotalPackOrders','TotalPackSold']);
     for(const {source,destination} of detailDestinations){
       if(canonical.has(source))continue;
-      const raw=row.details[source];
-      const value=val(raw);
-      if(value==='')continue;
-      if(numericSource.has(source)){
-        const n=Number(value.replace(/,/g,''));
-        if(!Number.isFinite(n))throw Error('Invalid '+source+' value for '+key);
-        cells[destination]=n;
-      } else if(boolSource.has(source)&&/^(TRUE|FALSE)$/i.test(value)){
-        cells[destination]=value.toUpperCase()==='TRUE';
-      } else cells[destination]=value;
+      const v=sourceValue(source,row.details[source],key);
+      if(v!=='')cells[destination]=v;
     }
-    // Ensure an empty source title cannot erase existing known item metadata.
     additions.push(cells);
-    existing.add(key);
+    existing.set(key,{row:cells,index:grid.length+additions.length});
   }
-  return {header,originalWidth,additions,repairs,quality,already:existing.size};
+  // Also reconcile older imported estimates if a new dated stock schedule
+  // arrives after the corresponding daily source has rolled out of its window.
+  for(const [key,e] of existing){
+    if(e.index>grid.length||!auto(e.row))continue;
+    const [date,product,vid]=key.split('|');
+    if(date>yesterday||vid==='*')continue;
+    const item=items.find(x=>id(x.productId)===product&&id(x.vendorId)===vid&&(x.matchStatus==='matched'||x.archiveEligible));
+    const sk=date+'|'+id(item?.packId)+'|'+vid;
+    if(!item||!schedule.has(sk))continue;
+    const orderRepair=repairedCells.get(e.index+'|'+c.orders),soldRepair=repairedCells.get(e.index+'|'+c.sold);
+    const orders=number(orderRepair?orderRepair.value:e.row[c.orders]),sold=number(soldRepair?soldRepair.value:e.row[c.sold]);
+    if(orders===null||sold===null)continue;
+    const estimate=estimateDatedStock(orders,sold,schedule.get(sk));
+    repair(e,c.stock,estimate.stock);repair(e,c.waste,estimate.waste);repair(e,c.source,estimate.source);
+    if(estimate.over)quality.push(key+' sold exceeds dated planned stock');
+  }
+  return {header,originalWidth,additions,repairs:[...repairedCells.values()],quality:[...new Set(quality)],already:existing.size};
 }
 async function loadHistory(sheets,spreadsheetId,tabs,configured='') {
   const candidates=tabs.filter(t=>t.title!=='Dedicated'&&t.title!=='Force');
