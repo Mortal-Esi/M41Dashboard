@@ -165,7 +165,7 @@ function drawDedicatedSupplyWasteChart(){
       borderColor:'#4C8CFF',backgroundColor:'rgba(76,140,255,0.09)',
       pointBackgroundColor:points.map(x=>x.partial||x.overCapacity?'#EF8354':x.source!=='Historical'?'#F2B84B':'#4C8CFF'),
       pointRadius:points.map(x=>x.pct===null?0:points.length>120?1.5:3),
-      spanGaps:false,tension:0.15,fill:true,
+      spanGaps:true,tension:0.15,fill:true,
     }]},
     options:{
       responsive:true,maintainAspectRatio:false,
@@ -338,7 +338,7 @@ function renderDedicatedSupply(){
       'Daily waste % = Sum(Waste Qty) / Sum(Allocated Stock Qty) × 100, weighted by stock. '+
       'Historical days use recorded waste; imported recent days use estimated discarded units '+
       '(max(0, dated planned stock − Sold)) for active items. Days without orders or sold are omitted. '+
-      'Partial days include only valid rows; dates with no valid rows are gaps. Amber = estimated; orange = partial or sold above planned stock. '+
+      'Partial days include only valid rows; dates with no valid rows remain missing, with the line connecting valid observations. Amber = estimated; orange = partial or sold above planned stock. '+
       'Last recorded orders: '+dsEscape(latestOrderDate||'—')+' · Last valid waste: '+dsEscape(wasteSeries.latestValid||'—')+'. '+
       'Partial days: '+dsNum(wasteSeries.partialDays)+'; flagged days: '+dsNum(wasteSeries.flaggedDays)+'. Coverage: '+dsNum(wasteSeries.validDays)+' / '+
       dsNum(wasteSeries.totalDays)+' active days · '+dsEscape(wasteSeries.start||'—')+' → '+
