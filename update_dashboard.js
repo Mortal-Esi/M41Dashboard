@@ -23,7 +23,8 @@
 const fs = require('fs');
 const path = require('path');
 const { google } = require('googleapis');
-const { buildCoverageHistory, buildLeadsModule, readDailyJiraFile } = require('./history_modules');
+const { buildCoverageHistory, readDailyJiraFile } = require('./history_modules');
+const { buildLeadTracking } = require('./lead_tracking');
 const { buildCpoSummary } = require('./cpo_summary');
 const { buildDedicatedSupply, mapDaily } = require('./dedicated_supply');
 const { loadHistory, syncHistory, dateOf, cols, parseStockSchedule } = require('./dedicated_history_sync');
@@ -62,8 +63,8 @@ const COVERAGE_SHEET_NAMES = {
   coverageResult: 'CoverageResult',
 };
 
-// Lead Tracking is temporarily disabled pending redesign. Keep its code intact.
-const LEAD_TRACKING_ENABLED = false;
+// Pack-level Lead Tracking with area-level category coverage.
+const LEAD_TRACKING_ENABLED = true;
 const OUTPUT_PATH = path.join(__dirname, 'dashboard_data.json');
 
 // ============================================================
@@ -569,41 +570,26 @@ async function main() {
 
   let leadsOutput = null;
   if (LEAD_TRACKING_ENABLED) {
-    console.log('Fetching Leads (Lead Pool tabs) + local Daily Jira file…');
+    console.log('Fetching Anchor/Super targets and lead pools + local Daily Jira file…');
     try {
       if (LEADS_SPREADSHEET_ID === 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE') {
-        console.log('  Skipped — LEADS_SPREADSHEET_ID not configured yet (see config.local.js.example).');
-      } else {
-        const titles = await listSheetTitles(sheets, LEADS_SPREADSHEET_ID);
-        const poolTabs = titles.filter((t) => /^lead pool\s*\(.+\)$/i.test(t.trim()));
-        const [poolRows, overviewRows] = await Promise.all([
-          Promise.all(poolTabs.map((t) => fetchSheetAsObjects(sheets, LEADS_SPREADSHEET_ID, t))),
-          titles.includes('Overview') ? fetchSheetAsObjects(sheets, LEADS_SPREADSHEET_ID, 'Overview') : [],
-        ]);
-        const daily = readDailyJiraFile(__dirname);
-        console.log(daily.rows
-          ? `  Daily Jira file: ${daily.file} (${daily.rows.length} issues, saved ${daily.modifiedAt.slice(0, 16).replace('T', ' ')} UTC)`
-          : `  WARNING — Daily Jira file not used: ${daily.error}`);
-        leadsOutput = buildLeadsModule({
-          leadPools: poolTabs.map((t, i) => ({ title: t, rows: poolRows[i] })),
-          daily,
-          mainRows: mainRaw,
-          overviewRows,
-        });
-        if (leadsOutput) {
-          for (const k of leadsOutput.months) {
-            const vs = leadsOutput.byMonth[k].vendors;
-            console.log(`  Leads ${k}: ${vs.length} vendors, ${vs.filter((v) => v.done).length} Done`);
-          }
-        } else {
-          console.log('  Skipped — no "Lead Pool (<Month>)" tab found.');
-        }
+        throw new Error('Set LEADS_SPREADSHEET_ID in config.local.js to the M41_Leads spreadsheet.');
       }
+      const tabs = ['Target-Anchor', 'Target-Super', 'Lead Pool-Anchor', 'Lead Pool-Super'];
+      const [anchorTargets,superTargets,anchorPool,superPool] = await fetchSheetsAsObjects(sheets, LEADS_SPREADSHEET_ID, tabs);
+      if (!anchorTargets.length || !superTargets.length) throw new Error('Empty Anchor/Super target tab.');
+      const daily = readDailyJiraFile(__dirname);
+      leadsOutput = buildLeadTracking({anchorTargets,superTargets,anchorPool,superPool,daily});
+      if (daily.rows) {
+        console.log('  Daily Jira file: ' + daily.file);
+        for (const [pool,group] of Object.entries(leadsOutput.groups)) {
+          console.log('  ' + pool + ': ' + group.total.qc + ' QC+ packs; ' + group.total.covered + '/' + group.total.target + ' target covered');
+        }
+      } else console.warn('  Daily Jira file missing: ' + daily.error);
     } catch (err) {
-      console.log(`  Skipped — could not read the Leads sheet (${err.message}). Share it with the service account as Viewer and set LEADS_SPREADSHEET_ID in config.local.js.`);
+      console.warn('  Lead Tracking unavailable: ' + err.message);
+      leadsOutput = {sourceSchema:'pack_area_v2',jiraError:err.message,jiraSource:null,groups:{}};
     }
-  } else {
-    console.log('Lead Tracking disabled — skipping Lead Pool and Daily Jira.');
   }
 
   // ---- DEDICATED SUPPLY: first-tab Product IDs + optional product-level ledger ----

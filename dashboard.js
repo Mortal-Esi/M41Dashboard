@@ -2374,8 +2374,37 @@ function doneRateCell(done, total){
   </div>`;
 }
 
+function renderLeadTrackingV2(L){
+  if(!L.jiraSource) return '<div class="empty-state">Lead Tracking unavailable: '+escapeHtml(L.jiraError||'Daily Jira file not loaded')+'. Set LEADS_SPREADSHEET_ID, share the sheet with the service account and put the Daily Jira export beside update_dashboard.js, then refresh.</div>';
+  const pct=(n,d)=>d?(n/d*100).toFixed(1)+'%':'—';
+  const n=v=>fmt(v||0);
+  const cells=arr=>arr.map(x=>'<td>'+escapeHtml(x)+'</td>').join('');
+  const headers=arr=>'<thead><tr>'+arr.map(x=>'<th>'+escapeHtml(x)+'</th>').join('')+'</tr></thead>';
+  const baseHeaders=['City','Target','QC & Beyond','Valid Anchor','Target Covered','Achievement','Anchor Share','Area Capped','Review'];
+  const exportRows=[['Pool',...baseHeaders]];
+  let result='<div class="section-note">Source: '+escapeHtml(L.jiraSource.file)+' · '+escapeHtml(L.jiraSource.modifiedAt||'')+' · All lead-pool actions. QC_Reject is history only; no Created Date filter. Title-level deduplication.</div><button id="leadsExportBtn" class="btn">Export city summary</button>';
+  for(const pool of ['Anchor','Super']){
+    const g=L.groups[pool];if(!g)continue;
+    const t=g.total;
+    const values=(r,label)=>[label,n(r.target),n(r.qc),n(r.eligible),n(r.covered),pct(r.covered,r.target),pct(r.eligible,r.qc),n(r.capped),n(r.review)];
+    const stat=(label,value,sub)=>'<div class="stat-card"><div class="label">'+escapeHtml(label)+'</div><div class="value">'+escapeHtml(value)+'</div><div class="sub">'+escapeHtml(sub||'')+'</div></div>';
+    result+='<h2>'+pool+' Lead Pool</h2><div class="stats-grid">'+stat('Target',n(t.target),'Packs')+stat('QC & Beyond',n(t.qc),'All qualifying titles')+stat('Achievement',pct(t.covered,t.target),n(t.covered)+' covered')+stat('Anchor Share',pct(t.eligible,t.qc),n(t.eligible)+' eligible')+'</div>';
+    if(pool==='Anchor')result+='<div class="section-note">Covered categories: Joojeh '+n(t.j)+' · Koobideh '+n(t.k)+' · Pizza '+n(t.p)+' · Other '+n(t.o)+'. Area/category quotas are capped; excess in one area does not offset another.</div>';
+    else result+='<div class="section-note">Super achievement counts all QC+ titles; area-capped coverage '+n(t.capped)+' ('+pct(t.capped,t.target)+'). Anchor Share is diagnostic only.</div>';
+    result+='<div class="table-wrap"><table>'+headers(baseHeaders)+'<tbody>'+g.cities.map(r=>'<tr>'+cells(values(r,r.city))+'</tr>').join('')+'<tr style="font-weight:bold">'+cells(values(t,'Total'))+'</tr></tbody></table></div>';
+    for(const r of [...g.cities,{...t,city:'Total'}])exportRows.push([pool,r.city,r.target,r.qc,r.eligible,r.covered,pct(r.covered,r.target),pct(r.eligible,r.qc),r.capped,r.review]);
+    const areaHeaders=['Marketing Area','Area ID','Target','QC+','Valid Anchor','Covered','Achievement','Anchor Share',...(pool==='Anchor'?['Joojeh (covered/target)','Koobideh (covered/target)','Pizza (covered/target)','Other (covered/target)']:['Area Capped'])];
+    result+='<h3>Marketing Area Detail</h3>'+g.cities.map(c=>'<details style="margin:8px 0"><summary style="cursor:pointer">'+escapeHtml(c.city)+' — '+n(c.covered)+' / '+n(c.target)+'</summary><div class="table-wrap"><table>'+headers(areaHeaders)+'<tbody>'+g.areas.filter(a=>a.city===c.city).map(a=>'<tr>'+cells([a.area,a.areaId,n(a.target),n(a.qc),n(a.eligible),n(a.covered),pct(a.covered,a.target),pct(a.eligible,a.qc),...(pool==='Anchor'?[a.j+'/'+a.targets[0],a.k+'/'+a.targets[1],a.p+'/'+a.targets[2],a.o+'/'+a.targets[3]]:[n(a.capped)])])+'</tr>').join('')+'</tbody></table></div></details>').join('');
+  }
+  leadsCityExport={month:'Pack Progress',rows:exportRows};
+  const w=L.warnings||{};
+  result+='<div class="section-note">Data quality: '+escapeHtml(String(w.duplicateTitles||0))+' duplicate titles removed · '+escapeHtml(String(w.conflictingVendors||0))+' conflicting vendor memberships excluded · '+escapeHtml(String(w.missingTitle||0))+' qualifying issues without titles · '+escapeHtml(String(w.segmentWithoutTitle||0))+' fifth-product segment without title · '+escapeHtml(String(w.targetMismatch||0))+' category target mismatches. Ambiguous kebab titles excluded from Anchor; primary lead area used.</div>';
+  return result;
+}
+
 function renderLeads(){
   const L = DATA.leads;
+  if(L && L.sourceSchema === 'pack_area_v2') return renderLeadTrackingV2(L);
   if(!L || !L.months || !L.months.length){
     return `<div class="empty-state">No Lead Tracking data available. Set LEADS_SPREADSHEET_ID in config.local.js, share the sheet with the service account, then re-run <code>node update_dashboard.js</code>.</div>`;
   }
