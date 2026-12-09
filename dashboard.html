@@ -77,6 +77,36 @@
   .stat-card.purple .value{ color:var(--purple); }
   .stat-card.warn .value{ color:var(--warn); }
 
+  /* Lead Tracking v2: align with the existing dashboard design system. */
+  #root > .stats-grid{
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));
+    gap:12px; margin:0 0 16px;
+  }
+  #root > .stats-grid .stat-card{ min-width:0; }
+  #root > .stats-grid .stat-card .label{ min-height:2.4em; line-height:1.2; color:var(--text-dim); }
+  #root > .stats-grid .stat-card .value{ font-variant-numeric:tabular-nums; }
+  #root > .stats-grid .stat-card:nth-child(3) .value{ color:var(--seg-a); }
+  #root > .stats-grid .stat-card:nth-child(5) .value{ color:var(--seg-b); }
+  #root:has(> .stats-grid) > h2{ font-size:17px; margin:24px 0 12px; }
+  #root:has(> .stats-grid) > h3{ font-size:13px; color:var(--text-dim); margin:20px 0 12px; }
+  #root:has(> .stats-grid) > .section-note{ margin:0 0 14px; line-height:1.5; color:var(--text-dim); }
+  #root:has(> .stats-grid) > .table-wrap{ margin-bottom:18px; }
+  #root:has(> .stats-grid) > details{
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+  }
+  #root:has(> .stats-grid) > details > summary{ padding:10px 14px; font-size:13px; color:var(--text-dim); }
+  #root:has(> .stats-grid) > details > summary:hover{ color:var(--text); }
+  #root:has(> .stats-grid) > details > .table-wrap{ border-width:1px 0 0; border-radius:0 0 var(--radius) var(--radius); }
+  #root:has(> .stats-grid) > details + .section-note{ margin-top:18px; }
+  #leadsExportBtn.btn{
+    display:inline-flex; align-items:center; justify-content:center;
+    padding:8px 14px; border:1px solid var(--border); border-radius:8px;
+    background:var(--panel-2); color:var(--text); font:inherit; font-size:12.5px;
+    font-weight:600; cursor:pointer; transition:border-color .15s,background .15s;
+  }
+  #leadsExportBtn.btn:hover{ border-color:var(--accent); background:var(--panel); }
+  #leadsExportBtn.btn:focus-visible{ outline:2px solid var(--accent); outline-offset:2px; }
+
   .card-grid{ display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:12px; }
   .list-card{ background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:16px 18px; cursor:pointer; transition:border-color .12s, transform .12s; }
   .list-card:hover{ border-color:var(--accent); transform:translateY(-1px); }
@@ -214,7 +244,7 @@
   <div class="empty-state">Loading dashboard_data.json…</div>
 </div>
 
-<script src="./dashboard.js?v=20261208-target-now"></script>
+<script src="./dashboard.js?v=20261209-lead-layout"></script>
 <script src="./cpo_summary_view.js?v=20261117"></script>
 <script src="./dedicated_supply_view.js?v=20261206-waste-connect"></script>
 </body>
