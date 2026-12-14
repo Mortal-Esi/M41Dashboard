@@ -66,13 +66,48 @@ function parseStockSchedule(grid) {
   }
   return result;
 }
-function estimateDatedStock(orders,sold,capacity) {
-  const active=orders>0||sold>0;
+function estimateDatedStock(orders,sold,capacity,brandActive=false) {
+  const active=orders>0||sold>0||(brandActive&&capacity>0);
   if(!active)return {stock:0,waste:0,over:false,source:'ReportOrderDaily | inactive by orders/sold'};
   if(capacity===null||capacity===undefined)return {stock:null,waste:null,over:false,source:'ReportOrderDaily | missing dated stock'};
   const over=sold>capacity;
   return {stock:capacity,waste:Math.max(0,capacity-sold),over,
-    source:'ReportOrderDaily | Stock_Schedule | estimated unused capacity'+(over?' | Sold exceeds stock':'')};
+    source:'ReportOrderDaily | Stock_Schedule / recurring plan | estimated unused capacity'+(brandActive&&orders===0&&sold===0?' | Narijeh active brand day':'')+(over?' | Sold exceeds stock':'')};
+}
+function isNarijeh(item){return /ناریجه/.test(val(item?.vendorName).replace(/ي/g,'ی'));}
+function prepareDedicatedStock(items,report,historyDates,yesterday,schedule){
+  const dates=[...new Set([...(report.dates||[]),...(historyDates||[])])].filter(d=>d<=yesterday);
+  const known=new Map(items.map(item=>[id(item.packId||item.productId)+'|'+id(item.vendorId),item]));
+  for(const item of items){
+    if(item.stockPolicy!=='recurring')continue;
+    const start=dateOf(item.recurringFrom),stock=number(item.baselineStock);
+    if(!start||stock===null)throw Error('Invalid recurring Dedicated stock policy for '+item.productId);
+    for(const date of dates){
+      if(date<start)continue;
+      const key=date+'|'+id(item.packId||item.productId)+'|'+id(item.vendorId);
+      if(!schedule.has(key))schedule.set(key,stock);
+    }
+  }
+  const activeDays=new Set((report.rows||[]).filter(r=>r.date<=yesterday&&Number(r.orders)>0&&isNarijeh(known.get(id(r.packId)+'|'+id(r.vendorId)))).map(r=>r.date));
+  const keyed=new Set((report.rows||[]).map(r=>r.date+'|'+id(r.packId)+'|'+id(r.vendorId)));
+  // User-confirmed: if any Narijeh hub sells on a reported day, all scheduled hubs
+  // are included; an omitted scheduled hub gets an explicit inferred zero row.
+  if(!report.invalid&&!report.duplicates&&Array.isArray(report.fields)){
+    let inferred=0;
+    for(const date of activeDays)for(const item of items){
+      if(!isNarijeh(item))continue;
+      const pack=id(item.packId||item.productId),vendor=id(item.vendorId),key=date+'|'+pack+'|'+vendor;
+      const start=dateOf(item.dedicatedStartDate),retired=dateOf(item.retiredFrom);
+      if((start&&date<start)||(retired&&date>=retired)||!(schedule.get(key)>0)||keyed.has(key))continue;
+      const details=Object.fromEntries(report.fields.map(f=>[f,'']));
+      const knownValues={OrderDate:date,PackID:pack,VendorID:vendor,PackName:item.title||'',VendorTitle:item.vendorName||'',TotalPackOrders:0,TotalPackSold:0};
+      for(const [field,value] of Object.entries(knownValues))if(Object.hasOwn(details,field))details[field]=value;
+      report.rows.push({date,packId:pack,vendorId:vendor,orders:0,sold:0,details,inferredNarijehZero:true});
+      keyed.add(key);inferred++;
+    }
+    if(inferred)(report.issues??=[]).push(inferred+' scheduled Narijeh hub-days inferred zero on active brand days');
+  }
+  return activeDays;
 }
 function planAppend(grid, report, items, yesterday, schedule=new Map()) {
   if(!grid?.length||!validHeader(grid[0]))throw Error('Dedicated ledger header is missing or incompatible');
@@ -143,6 +178,8 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
   const sorted=(report.rows||[]).filter(x=>x.date<=yesterday&&(!earliestHistoryDate||x.date>=earliestHistoryDate))
     .sort((a,b)=>a.date.localeCompare(b.date)||a.packId.localeCompare(b.packId)||a.vendorId.localeCompare(b.vendorId));
   const observedFirstByItem=new Map(), startByItem=new Map();
+  const narijehActiveDays=new Set(sorted.filter(r=>Number(r.orders)>0&&isNarijeh(mapped.get(id(r.packId)+'|'+id(r.vendorId)))).map(r=>r.date));
+  for(const [key,e] of existing){const [date,product,vid]=key.split('|');if(Number(e.row[c.orders])>0&&isNarijeh(items.find(x=>id(x.productId)===product&&id(x.vendorId)===vid)))narijehActiveDays.add(date);}
   for(const row of sorted){
     const item=mapped.get(id(row.packId)+'|'+id(row.vendorId));
     if(item&&(Number(row.orders)>0||Number(row.sold)>0))
@@ -196,6 +233,11 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
     }
     const baseline=startByItem.get(itemKey);
     if(!existingEntry&&(!baseline||row.date<baseline))continue;
+    const retired=dateOf(item.retiredFrom);
+    if(retired&&row.date>=retired){
+      if(Number(row.orders)>0||Number(row.sold)>0)quality.push(key+' positive activity after retirement; retained');
+      else if(!existingEntry)continue;
+    }
     if(c.vendor<0&&(mappingById.get(product)?.size||0)>1)
       throw Error('Historical ledger lacks VendorID but ProductID maps to multiple vendors: '+product);
     const orders=number(row.orders),sold=number(row.sold);
@@ -207,7 +249,8 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
     // Keep an older scheduled estimate if the schedule has been pruned.
     if(capacity===null&&existingEntry&&/Stock_Schedule/i.test(val(existingEntry.row[c.source])))
       capacity=number(existingEntry.row[c.stock]);
-    const estimate=estimateDatedStock(orders,sold,capacity);
+    const estimate=estimateDatedStock(orders,sold,capacity,isNarijeh(item)&&narijehActiveDays.has(row.date));
+    if(row.inferredNarijehZero)estimate.source+=' | inferred missing scheduled hub';
     if(existingEntry){
       const e=existingEntry;
       // The exact dated source row is authoritative for orders/sold.
@@ -263,7 +306,8 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
     const orderRepair=repairedCells.get(e.index+'|'+c.orders),soldRepair=repairedCells.get(e.index+'|'+c.sold);
     const orders=number(orderRepair?orderRepair.value:e.row[c.orders]),sold=number(soldRepair?soldRepair.value:e.row[c.sold]);
     if(orders===null||sold===null)continue;
-    const estimate=estimateDatedStock(orders,sold,schedule.get(sk));
+    const estimate=estimateDatedStock(orders,sold,schedule.get(sk),isNarijeh(item)&&narijehActiveDays.has(date));
+    if(/inferred missing scheduled hub/.test(val(e.row[c.source])))estimate.source+=' | inferred missing scheduled hub';
     repair(e,c.stock,estimate.stock);repair(e,c.waste,estimate.waste);repair(e,c.source,estimate.source);
     if(estimate.over)quality.push(key+' sold exceeds dated planned stock');
   }
@@ -353,4 +397,4 @@ async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday,s
   const raw=grid.slice(1).map(row=>Object.fromEntries(grid[0].map((h,i)=>[h,row[i]===undefined?null:row[i]])));
   return {title:history.title,added:plan.additions.length,repairedRows:new Set(plan.repairs.map(p=>p.row)).size,quality:plan.quality,raw};
 }
-module.exports={cols,identify,validHeader,planAppend,loadHistory,syncHistory,dateOf,parseStockSchedule,estimateDatedStock};
+module.exports={cols,identify,validHeader,planAppend,loadHistory,syncHistory,dateOf,parseStockSchedule,estimateDatedStock,prepareDedicatedStock,isNarijeh};
