@@ -55,6 +55,9 @@ function parseStockSchedule(grid) {
   const c=Object.fromEntries(['Date','VendorID','PackID','DailyStock'].map(k=>[k,header.indexOf(norm(k))]));
   if(Object.values(c).some(i=>i<0))throw Error('Stock_Schedule schema missing Date, VendorID, PackID or DailyStock');
   const result=new Map();
+  result.provisionalKeys=new Set();
+  result.recurringKeys=new Set();
+  const matchStatus=header.indexOf(norm('MatchStatus'));
   for(let i=1;i<grid.length;i++){
     const row=grid[i]||[];
     if(!row.some(x=>val(x)))continue;
@@ -63,6 +66,7 @@ function parseStockSchedule(grid) {
     const key=date+'|'+pack+'|'+vendor;
     if(result.has(key)&&result.get(key)!==stock)throw Error('Conflicting Stock_Schedule entries: '+key);
     result.set(key,stock);
+    if(matchStatus>=0&&norm(row[matchStatus])==='provisional')result.provisionalKeys.add(key);
   }
   return result;
 }
@@ -72,7 +76,14 @@ function estimateDatedStock(orders,sold,capacity,brandActive=false) {
   if(capacity===null||capacity===undefined)return {stock:null,waste:null,over:false,source:'ReportOrderDaily | missing dated stock'};
   const over=sold>capacity;
   return {stock:capacity,waste:Math.max(0,capacity-sold),over,
-    source:'ReportOrderDaily | Stock_Schedule / recurring plan | estimated unused capacity'+(brandActive&&orders===0&&sold===0?' | Narijeh active brand day':'')+(over?' | Sold exceeds stock':'')};
+    source:'ReportOrderDaily | Stock_Schedule | estimated unused capacity'+(brandActive&&orders===0&&sold===0?' | Narijeh active brand day':'')+(over?' | Sold exceeds stock':'')};
+}
+function markStockEstimate(estimate,schedule,key){
+  if(estimate.stock!==null&&estimate.stock>0){
+    if(schedule.recurringKeys?.has(key))estimate.source+=' | effective recurring baseline';
+    if(schedule.provisionalKeys?.has(key))estimate.source+=' | provisional planned stock';
+  }
+  return estimate;
 }
 function isNarijeh(item){return /ناریجه/.test(val(item?.vendorName).replace(/ي/g,'ی'));}
 function prepareDedicatedStock(items,report,historyDates,yesterday,schedule){
@@ -85,7 +96,7 @@ function prepareDedicatedStock(items,report,historyDates,yesterday,schedule){
     for(const date of dates){
       if(date<start)continue;
       const key=date+'|'+id(item.packId||item.productId)+'|'+id(item.vendorId);
-      if(!schedule.has(key))schedule.set(key,stock);
+      if(!schedule.has(key)){schedule.set(key,stock);(schedule.recurringKeys??=new Set()).add(key);}
     }
   }
   const activeDays=new Set((report.rows||[]).filter(r=>r.date<=yesterday&&Number(r.orders)>0&&isNarijeh(known.get(id(r.packId)+'|'+id(r.vendorId)))).map(r=>r.date));
@@ -249,7 +260,7 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
     // Keep an older scheduled estimate if the schedule has been pruned.
     if(capacity===null&&existingEntry&&/Stock_Schedule/i.test(val(existingEntry.row[c.source])))
       capacity=number(existingEntry.row[c.stock]);
-    const estimate=estimateDatedStock(orders,sold,capacity,isNarijeh(item)&&narijehActiveDays.has(row.date));
+    const estimate=markStockEstimate(estimateDatedStock(orders,sold,capacity,isNarijeh(item)&&narijehActiveDays.has(row.date)),schedule,scheduleKey);
     if(row.inferredNarijehZero)estimate.source+=' | inferred missing scheduled hub';
     if(existingEntry){
       const e=existingEntry;
@@ -306,8 +317,9 @@ function planAppend(grid, report, items, yesterday, schedule=new Map()) {
     const orderRepair=repairedCells.get(e.index+'|'+c.orders),soldRepair=repairedCells.get(e.index+'|'+c.sold);
     const orders=number(orderRepair?orderRepair.value:e.row[c.orders]),sold=number(soldRepair?soldRepair.value:e.row[c.sold]);
     if(orders===null||sold===null)continue;
-    const estimate=estimateDatedStock(orders,sold,schedule.get(sk),isNarijeh(item)&&narijehActiveDays.has(date));
-    if(/inferred missing scheduled hub/.test(val(e.row[c.source])))estimate.source+=' | inferred missing scheduled hub';
+    const estimate=markStockEstimate(estimateDatedStock(orders,sold,schedule.get(sk),isNarijeh(item)&&narijehActiveDays.has(date)),schedule,sk);
+    const sourceRepair=repairedCells.get(e.index+'|'+c.source);
+    if(/inferred missing scheduled hub/.test(val(sourceRepair?sourceRepair.value:e.row[c.source])))estimate.source+=' | inferred missing scheduled hub';
     repair(e,c.stock,estimate.stock);repair(e,c.waste,estimate.waste);repair(e,c.source,estimate.source);
     if(estimate.over)quality.push(key+' sold exceeds dated planned stock');
   }
@@ -397,4 +409,4 @@ async function syncHistory(sheets,spreadsheetId,history,report,items,yesterday,s
   const raw=grid.slice(1).map(row=>Object.fromEntries(grid[0].map((h,i)=>[h,row[i]===undefined?null:row[i]])));
   return {title:history.title,added:plan.additions.length,repairedRows:new Set(plan.repairs.map(p=>p.row)).size,quality:plan.quality,raw};
 }
-module.exports={cols,identify,validHeader,planAppend,loadHistory,syncHistory,dateOf,parseStockSchedule,estimateDatedStock,prepareDedicatedStock,isNarijeh};
+module.exports={cols,identify,validHeader,planAppend,loadHistory,syncHistory,dateOf,parseStockSchedule,estimateDatedStock,prepareDedicatedStock,isNarijeh,markStockEstimate};
