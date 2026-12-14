@@ -1,5 +1,5 @@
 'use strict';
-const { estimateDatedStock } = require('./dedicated_history_sync');
+const { estimateDatedStock, isNarijeh, dateOf } = require('./dedicated_history_sync');
 /**
  * Parse All_Done / ReportOrderDaily at Date × PackID × VendorID grain.
  * Positional columns are defined by the verified report header and
@@ -64,6 +64,8 @@ function enrichDedicatedReport(items, report, schedule=new Map(), historyStock=n
   const validDates=report.dates;
   const keyed=new Map(report.rows.map(r=>[r.date+'|'+r.packId+'|'+r.vendorId,r]));
   const byDate=[];
+  const narijehIds=new Set(items.filter(isNarijeh).map(x=>asId(x.packId||x.productId)+'|'+asId(x.vendorId)));
+  const activeDays=new Set(report.rows.filter(r=>Number(r.orders)>0&&narijehIds.has(r.packId+'|'+r.vendorId)).map(r=>r.date));
   let excessCount=0;
   for(const date of validDates) {
     for(const item of items) {
@@ -71,13 +73,15 @@ function enrichDedicatedReport(items, report, schedule=new Map(), historyStock=n
       const pack=asId(item.packId||item.productId);
       const key=date+'|'+pack+'|'+vid;
       const entry=vid?keyed.get(key):null;
+      const start=dateOf(item.dedicatedStartDate),retired=dateOf(item.retiredFrom);
+      if((start&&date<start)||(retired&&date>=retired&&!(Number(entry?.orders)>0||Number(entry?.sold)>0)))continue;
       const missingMapping=!vid||(item.matchStatus==='ambiguous'&&!item.archiveEligible);
       const orders=missingMapping||!entry?null:entry.orders;
       const sold=missingMapping||!entry?null:entry.sold;
       const historical=historyStock.get(date+'|'+id+'|'+vid);
       const dailyStock=schedule.get(key)??historical??null;
       const activeByOrder=orders!==null?orders>0:null;
-      const estimate=orders===null||sold===null?{waste:null,over:false}:estimateDatedStock(orders,sold,dailyStock);
+      const estimate=orders===null||sold===null?{waste:null,over:false}:estimateDatedStock(orders,sold,dailyStock,isNarijeh(item)&&activeDays.has(date));
       const waste=estimate.waste;
       const overCapacity=estimate.over;
       if(overCapacity)excessCount++;
@@ -91,7 +95,7 @@ function enrichDedicatedReport(items, report, schedule=new Map(), historyStock=n
     status:report.status,source:report.source,
     dates:validDates,latest:report.latest,byDate,
     issues,duplicates:report.duplicates,invalid:report.invalid,
-    wasteMethod:'Reported inactive rows (Orders=Sold=0) => estimated waste=0; otherwise max(0, dated Stock_Schedule stock minus Sold). Missing source rows or dated stock stay unknown; older stored history is fallback. Estimated waste is not a measured physical count.',
+    wasteMethod:'Inactive days => estimated waste=0; active Narijeh brand days include scheduled hubs even with zero orders; otherwise max(0, dated schedule or effective recurring stock minus Sold). Missing stock remains unknown. Estimated waste is not a measured physical count.',
     excessCount,
   };
 }
