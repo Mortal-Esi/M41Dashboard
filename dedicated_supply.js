@@ -43,6 +43,10 @@ function readProductIds(grid) {
   const titleCol = headIndex >= 0 ? headerIndex('full_title') : -1;
   const stockCol = headIndex >= 0 ? headerIndex('DailyStock') : -1;
   const startCol = headIndex >= 0 ? headerIndex('DedicatedStartDate') : -1;
+  const policyCol = headIndex >= 0 ? headerIndex('StockPolicy') : -1;
+  const baselineCol = headIndex >= 0 ? headerIndex('BaselineStock') : -1;
+  const recurringCol = headIndex >= 0 ? headerIndex('RecurringFrom') : -1;
+  const retiredCol = headIndex >= 0 ? headerIndex('RetiredFrom') : -1;
   const explicitPackIds = normalize(header)==='packid';
   const ids = [], records = [];
   let missingStock = 0;
@@ -60,7 +64,11 @@ function readProductIds(grid) {
     records.push({id, vendorId:vendorIdCol>=0 ? idOf(row[vendorIdCol]) : '',
       vendorName:vendorCol>=0 ? textOf(row[vendorCol]) : '',
       title:titleCol>=0 ? textOf(row[titleCol]) : '', dailyStock, explicitPackIds,
-      dedicatedStartDate:startCol>=0 ? textOf(row[startCol]) : ''});
+      dedicatedStartDate:startCol>=0 ? textOf(row[startCol]) : '',
+      stockPolicy:policyCol>=0 ? textOf(row[policyCol]).toLowerCase() : '',
+      baselineStock:baselineCol>=0 ? numberOf(row[baselineCol]) : null,
+      recurringFrom:recurringCol>=0 ? textOf(row[recurringCol]) : '',
+      retiredFrom:retiredCol>=0 ? textOf(row[retiredCol]) : ''});
   }
   return {ids, duplicates, header, invalidRows, records, missingStock};
 }
@@ -193,6 +201,8 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
       productId:id,packId:source.explicitPackIds?id:null,vendorId:source.vendorId||null,
       archiveEligible:!!(source.explicitPackIds&&source.vendorId),
       dedicatedStartDate:source.dedicatedStartDate||null,
+      stockPolicy:source.stockPolicy,baselineStock:source.baselineStock,
+      recurringFrom:source.recurringFrom||null,retiredFrom:source.retiredFrom||null,
       title:source.title||null,vendorName:source.vendorName||null,dailyStock:source.dailyStock,
     };
     const vendorIds = new Set(matches.map(r=>idOf(r.VendorID)));
@@ -223,6 +233,8 @@ function buildDedicatedSupply({idGrid, mainRows, impressionRows, impressionSlots
     return {
       productId:id, packId, matchStatus:'matched', matchedBy, dailyStock:source.dailyStock,
       archiveEligible:!!(packId&&vendorId), dedicatedStartDate:source.dedicatedStartDate||null,
+      stockPolicy:source.stockPolicy,baselineStock:source.baselineStock,
+      recurringFrom:source.recurringFrom||null,retiredFrom:source.retiredFrom||null,
       vendorId, vendorName:textOf(r.Title), title:textOf(r.full_title), city:textOf(r.City),
       area:areaByVendor.get(vendorId)||'Unknown', tier:textOf(r.VendorTier),
       kitchen:Number(r.Kitchen)===1, active:isActive, price, rate,
