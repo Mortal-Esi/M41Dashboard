@@ -31,6 +31,10 @@ function dsScopedItems(items) {
     (dsVendorFilter==='all'||String(item.vendorId)===dsVendorFilter));
 }
 function dsSnapshotItems(items,date){return items.filter(item=>(!item.dedicatedStartDate||item.dedicatedStartDate<=date)&&(!item.retiredFrom||item.retiredFrom>date));}
+function dsHistoryVisible(row,item){
+  // Only hide post-retirement all-zero records; never hide positive historical activity.
+  return !item?.retiredFrom||row.date<item.retiredFrom||[row.orders,row.sold,row.stock,row.waste].some(v=>v===null||v===undefined||Number(v)!==0);
+}
 function dsYesterdayTehran(now=new Date()) {
   const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now).map(p=>[p.type,p.value]));
   const d=new Date(Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day)-1));
@@ -107,9 +111,9 @@ function dsGroups(rows,itemsByKey) {
 function dsWasteSeries(ds,items) {
   const period=dsPeriod(ds);
   // Reuse the same Brand/Vendor scope as every other Dedicated metric.
-  const allowed=new Set((items||[]).map(x=>String(x.productId)+'|'+String(x.vendorId)));
+  const allowed=new Map((items||[]).map(x=>[String(x.productId)+'|'+String(x.vendorId),x]));
   const rows=(ds.daily?.rows||[])
-    .filter(r=>period.includes(r.date)&&allowed.has(String(r.productId)+'|'+String(r.vendorId)))
+    .filter(r=>period.includes(r.date)&&allowed.has(String(r.productId)+'|'+String(r.vendorId))&&dsHistoryVisible(r,allowed.get(String(r.productId)+'|'+String(r.vendorId))))
     .filter(r=>dsWasteVendorFilter==='all'||String(r.vendorId)===dsWasteVendorFilter)
     .filter(r=>dsWasteItemFilter==='all'||String(r.productId)===dsWasteItemFilter);
   const grouped=new Map();
@@ -262,7 +266,7 @@ function renderDedicatedSupply(){
   const scopedKeys=new Set(scopedItems.map(item=>String(item.productId)+'|'+String(item.vendorId)));
   // The committed ledger preserves the project's original historical records and synced estimates.
   // Missing calendar/product-days are not manufactured as zero rows.
-  const scopedRows=(ds.daily?.rows||[]).filter(row=>period.includes(row.date)&&scopedKeys.has(String(row.productId)+'|'+String(row.vendorId)))
+  const scopedRows=(ds.daily?.rows||[]).filter(row=>period.includes(row.date)&&scopedKeys.has(String(row.productId)+'|'+String(row.vendorId))&&dsHistoryVisible(row,itemByKey.get(String(row.productId)+'|'+String(row.vendorId))))
     .map(row=>({...row,packId:String(row.productId),vendorId:String(row.vendorId)}));
   const sum=key=>dsSumComplete(scopedRows,key,scopedRows.length);
   const orders=sum('orders'),sold=sum('sold'),waste=sum('waste');
@@ -311,6 +315,7 @@ function renderDedicatedSupply(){
     g.impressionExposure=impressionAligned?dsExposure(dsSnapshotItems(vendorItems,impressionDate),impressionSlots):null;
   }
   const rawQuality=[...(report?.issues||[]),...(ds.historySync?.issues||[])];
+  const provisionalCount=scopedRows.filter(r=>/provisional planned stock/i.test(r.wasteSource||'')).length;
   let html='<div class="section-title" style="margin:0 0 14px">Dedicated Supply</div>'+
     '<div class="filter-bar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'+
       dsCombo('dsReportDate','Period',dateOptions,dsReportDate)+
@@ -376,6 +381,7 @@ function renderDedicatedSupply(){
     'Period orders/sold/waste: Dedicated ledger ('+dsEscape(dailyCov)+'). MTD filter uses recorded current-month days through yesterday (Tehran); separate MTD snapshot: MainData.NewMonthPO/NewMonthPS. '+
     'Conversion = Orders / Impressions. Impression is a single undated yesterday snapshot, provisionally assigned to '+
     dsEscape(impressionDate||'unknown')+'; historical conversion is unavailable.</div>';
+  if(provisionalCount)html+='<div class="section-note" style="color:var(--warn)">'+dsNum(provisionalCount)+' product-days use provisional planned stock; estimated waste is subject to confirmation.</div>';
   if(rawQuality.length)html+='<div class="section-note" style="color:var(--warn)">Source warnings: '+dsEscape(rawQuality.slice(0,2).join(' | '))+'</div>';
 
   // Vendor breakdown — one compact table, matching the current period.
@@ -396,12 +402,12 @@ function renderDedicatedSupply(){
   html+='<div class="section-title" style="margin-top:20px">Product × day</div>'+
     '<div class="filter-bar" style="margin-bottom:10px"><input id="dsSearch" class="search-box" value="'+escapeAttr(dsSearchText)+'" placeholder="Search pack, product, vendor…" style="max-width:320px"></div>'+
     '<div class="table-wrap" style="max-height:570px"><table><thead><tr>'+
-    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Impressions</th><th>Observed window</th><th>30m slots</th><th>Conversion</th><th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Rating</th>'+
+    '<th>Date</th><th>Product / PackID</th><th>Vendor</th><th>Orders</th><th>Sold</th><th>Stock</th><th>Impressions</th><th>Observed window</th><th>30m slots</th><th>Conversion</th><th>Waste</th><th>Orders MTD</th><th>Sold MTD</th><th>Rating</th>'+
     '</tr></thead><tbody id="dsProductRows">'+
     selectedRows.slice().sort((a,b)=>b.date.localeCompare(a.date)||b.orders-a.orders)
       .map(r=>'<tr data-search="'+escapeAttr((r.date+' '+r.packId+' '+r.title+' '+r.vendorName).toLowerCase())+'">'+
         '<td>'+dsEscape(r.date)+'</td><td>'+dsEscape(r.title)+' <span class="dim">#'+dsEscape(r.packId)+'</span>'+(r.retired?' <span class="dim">· Retired</span>':'')+'</td>'+
-        '<td>'+dsEscape(r.vendorName)+'</td><td>'+dsNum(r.orders)+'</td><td>'+dsNum(r.sold)+'</td>'+
+        '<td>'+dsEscape(r.vendorName)+'</td><td>'+dsNum(r.orders)+'</td><td>'+dsNum(r.sold)+'</td><td title="'+escapeAttr(r.wasteSource||'')+'">'+dsNum(r.stock)+( /provisional planned stock/i.test(r.wasteSource||'')?' *':'')+'</td>'+
         '<td>'+dsNum(r.impressions)+'</td>'+ 
         '<td title="'+escapeAttr(r.impressionTooltip)+'">'+dsEscape(dsTimeWindow(r.impressionExposure,r.impressions))+'</td>'+ 
         '<td>'+dsTimeSlotCount(r.impressionExposure,r.impressions)+'</td>'+ 
