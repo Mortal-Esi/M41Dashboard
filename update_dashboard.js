@@ -27,7 +27,7 @@ const { buildCoverageHistory, readDailyJiraFile } = require('./history_modules')
 const { buildLeadTracking } = require('./lead_tracking');
 const { buildCpoSummary } = require('./cpo_summary');
 const { buildDedicatedSupply, mapDaily } = require('./dedicated_supply');
-const { loadHistory, syncHistory, dateOf, cols, parseStockSchedule } = require('./dedicated_history_sync');
+const { loadHistory, syncHistory, dateOf, cols, parseStockSchedule, prepareDedicatedStock } = require('./dedicated_history_sync');
 const { parseReportOrderDaily, enrichDedicatedReport } = require('./dedicated_order_daily');
 
 // ============================================================
@@ -1434,6 +1434,7 @@ async function main() {
   const sourceYesterday=new Date(tehranToday+'T00:00:00Z');
   sourceYesterday.setUTCDate(sourceYesterday.getUTCDate()-1);
   dedicatedSupply.impressionSnapshotDate=sourceYesterday.toISOString().slice(0,10);
+  dedicatedSupply.plannedStockDate=tehranToday;
   dedicatedSupply.impressionDateBasis='assumed_yesterday_from_refresh_in_tehran';
   // Read reported orders/sold from All_Done / ReportOrderDaily, not MainData.PO/PS.
   // Reporting is optional for the rest of the dashboard: on API failure show
@@ -1447,6 +1448,7 @@ async function main() {
         .map(r=>dateOf(r[historyCols.date])).filter(Boolean).sort();
       await hydrateDedicatedReportDetail(sheets,SPREADSHEET_ID,dailyReport,
         historyDates[0]||null,dedicatedSupply.impressionSnapshotDate);
+      prepareDedicatedStock(dedicatedSupply.items,dailyReport,historyDates,dedicatedSupply.impressionSnapshotDate,dsStockSchedule);
       const historicalStock=new Map();
       for(const row of dedicatedSupply.daily.rows){
         const matched=dedicatedSupply.items.filter(x=>String(x.productId)===String(row.productId)&&(!row.vendorId||String(x.vendorId)===String(row.vendorId)));
