@@ -30,6 +30,7 @@ function dsScopedItems(items) {
   return (items||[]).filter(item=>dsMatchesBrand(item)&&
     (dsVendorFilter==='all'||String(item.vendorId)===dsVendorFilter));
 }
+function dsSnapshotItems(items,date){return items.filter(item=>(!item.dedicatedStartDate||item.dedicatedStartDate<=date)&&(!item.retiredFrom||item.retiredFrom>date));}
 function dsYesterdayTehran(now=new Date()) {
   const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now).map(p=>[p.type,p.value]));
   const d=new Date(Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day)-1));
@@ -117,7 +118,7 @@ function dsWasteSeries(ds,items) {
     const d=grouped.get(r.date);
     const stock=r.stock, waste=r.waste, sold=r.sold;
     const active=(Number.isFinite(r.orders)&&r.orders>0)||(Number.isFinite(sold)&&sold>0);
-    if(active)d.active=true;
+    if(active||(Number.isFinite(stock)&&stock>0&&/Narijeh active brand day/.test(r.wasteSource||'')))d.active=true;
     // Planned stock is retained even if sales exceeded it: estimated waste is zero,
     // not negative. Only permit that exception for imported estimates, never audited rows.
     const estimated=/reportorderdaily|estimated/i.test(r.wasteSource||'');
@@ -226,7 +227,7 @@ function drawDedicatedSupplyImpressionChart(){
   const period=dsPeriod(ds);
   if(!period.single||period.single!==ds.impressionSnapshotDate)return;
   const slots=ds.impressionSlots||[];
-  const items=dsScopedItems(ds.items||[]);
+  const items=dsSnapshotItems(dsScopedItems(ds.items||[]),ds.impressionSnapshotDate);
   const counts=dsSlotsSum(items,slots);
   if(!counts)return;
   charts.dsImpressionByTime=new Chart(canvas,{
@@ -274,13 +275,17 @@ function renderDedicatedSupply(){
   const singleDate=period.single;
   const impressionAligned=!!singleDate&&singleDate===impressionDate;
   const impressionSlots=Array.isArray(ds.impressionSlots)?ds.impressionSlots:[];
-  const impressionSeries=impressionAligned?dsSlotsSum(scopedItems,impressionSlots):null;
-  const impressions=impressionAligned&&scopedItems.length&&scopedItems.every(x=>Number.isFinite(x.impressionsYesterday))
-    ?scopedItems.reduce((a,x)=>a+x.impressionsYesterday,0):null;
-  const overallExposure=impressionAligned?dsExposure(scopedItems,impressionSlots):null;
+  const snapshotItems=dsSnapshotItems(scopedItems,impressionDate||period.end);
+  const currentItems=scopedItems.filter(x=>x.stockPolicy!=='retired');
+  const plannedItems=currentItems.filter(x=>x.stockPolicy==='recurring');
+  const plannedStock=plannedItems.length&&plannedItems.every(x=>Number.isFinite(x.dailyStock))?plannedItems.reduce((a,x)=>a+x.dailyStock,0):null;
+  const impressionSeries=impressionAligned?dsSlotsSum(snapshotItems,impressionSlots):null;
+  const impressions=impressionAligned&&snapshotItems.length&&snapshotItems.every(x=>Number.isFinite(x.impressionsYesterday))
+    ?snapshotItems.reduce((a,x)=>a+x.impressionsYesterday,0):null;
+  const overallExposure=impressionAligned?dsExposure(snapshotItems,impressionSlots):null;
   const conversion=impressions!==null&&orders!==null?dsPct(orders,impressions):'—';
   const stock=sum('stock');
-  const rating=dsRateBreakdown(scopedItems);
+  const rating=dsRateBreakdown(currentItems);
   const countActive=scopedRows.filter(x=>x.orders>0||x.sold>0).length;
   // All summary and vendor/product values should use the SAME date filter.
   const selectedRows=scopedRows.map(r=>{
@@ -288,7 +293,7 @@ function renderDedicatedSupply(){
     const imp=(impressionDate&&r.date===impressionDate&&Number.isFinite(item?.impressionsYesterday))
       ? item.impressionsYesterday : null;
     return {...r,
-      vendorName:item?.vendorName||'—',title:item?.title||'—',rate:item?.rate??null,
+      vendorName:item?.vendorName||'—',title:item?.title||'—',rate:item?.rate??null,retired:item?.stockPolicy==='retired',
       impressions:imp,conversion:imp!==null?dsPct(r.orders,imp):'—',
        impressionExposure:imp!==null?(item?.observedExposure||null):null,
        impressionTooltip:imp!==null?dsSlotTooltip(item,impressionSlots):'No dated impression snapshot',
@@ -302,8 +307,8 @@ function renderDedicatedSupply(){
       ?vendorItems.reduce((a,x)=>a+x.mtdOrders,0):null;
     g.mtdSold=vendorItems.length&&vendorItems.every(x=>x.mtdSold!==null)
       ?vendorItems.reduce((a,x)=>a+x.mtdSold,0):null;
-    g.avgRate=dsRateBreakdown(vendorItems).avg;
-    g.impressionExposure=impressionAligned?dsExposure(vendorItems,impressionSlots):null;
+    g.avgRate=dsRateBreakdown(vendorItems.filter(x=>x.stockPolicy!=='retired')).avg;
+    g.impressionExposure=impressionAligned?dsExposure(dsSnapshotItems(vendorItems,impressionDate),impressionSlots):null;
   }
   const rawQuality=[...(report?.issues||[]),...(ds.historySync?.issues||[])];
   let html='<div class="section-title" style="margin:0 0 14px">Dedicated Supply</div>'+
@@ -354,6 +359,7 @@ function renderDedicatedSupply(){
     dsMetric('Waste',dsNum(waste),'Recorded or estimated by date')+
     dsMetric('Allocated stock',dsNum(stock),'Sum of recorded product-days')+
     '</div>';
+  if(plannedItems.length)html+='<div class="stat-row">'+dsMetric('Planned stock · '+dsEscape(ds.plannedStockDate||'latest'),dsNum(plannedStock),'Current recurring menu · excludes retired packs')+dsMetric('Current planned packs',dsNum(plannedItems.length))+'</div>';
   html+='<div class="stat-row">'+
     dsMetric('Orders MTD (snapshot)',dsNum(mtdOrders),'Current MainData')+
     dsMetric('Sold MTD (snapshot)',dsNum(mtdSold),'Current MainData')+
@@ -394,7 +400,7 @@ function renderDedicatedSupply(){
     '</tr></thead><tbody id="dsProductRows">'+
     selectedRows.slice().sort((a,b)=>b.date.localeCompare(a.date)||b.orders-a.orders)
       .map(r=>'<tr data-search="'+escapeAttr((r.date+' '+r.packId+' '+r.title+' '+r.vendorName).toLowerCase())+'">'+
-        '<td>'+dsEscape(r.date)+'</td><td>'+dsEscape(r.title)+' <span class="dim">#'+dsEscape(r.packId)+'</span></td>'+
+        '<td>'+dsEscape(r.date)+'</td><td>'+dsEscape(r.title)+' <span class="dim">#'+dsEscape(r.packId)+'</span>'+(r.retired?' <span class="dim">· Retired</span>':'')+'</td>'+
         '<td>'+dsEscape(r.vendorName)+'</td><td>'+dsNum(r.orders)+'</td><td>'+dsNum(r.sold)+'</td>'+
         '<td>'+dsNum(r.impressions)+'</td>'+ 
         '<td title="'+escapeAttr(r.impressionTooltip)+'">'+dsEscape(dsTimeWindow(r.impressionExposure,r.impressions))+'</td>'+ 
@@ -419,7 +425,7 @@ function renderDedicatedSupply(){
         '<div style="font-size:12px;margin-top:5px">'+dsNum(count)+'</div>'+
         '<div class="dim" style="font-size:10px;white-space:nowrap">'+dsEscape(k)+'</div></div>';}).join('')+
     '</div></div></div>';
-  html+='<div class="section-note" style="margin-top:12px">Waste estimates: 0 for reported inactive rows; otherwise max(0, dated planned stock−Sold). Missing dated stock is unknown. Estimated discarded units are distinguished from recorded physical waste. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; observed time buckets are not continuous availability. Avoid comparing non-matching periods.</div>';
+  html+='<div class="section-note" style="margin-top:12px">Waste estimates: 0 on closed days; Narijeh active brand days include scheduled zero-sales hubs. Otherwise max(0, dated plan or effective recurring stock−Sold). Missing stock is unknown. Estimated discarded units are distinguished from recorded physical waste. Rating is the current MainData snapshot, not a historical daily rating. Impression has no date column; observed time buckets are not continuous availability. Avoid comparing non-matching periods.</div>';
   return html;
 }
 document.getElementById('root').addEventListener('change',e=>{
