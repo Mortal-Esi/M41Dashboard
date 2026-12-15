@@ -22,3 +22,7 @@ Daily*.csv
 daily*.xlsx
 daily*.xls
 daily*.csv
+
+# Local planning snapshot, containing internal lead membership — never publish.
+Lead_Tracking_Inputs*.xlsx
+~$Lead_Tracking_Inputs*.xlsx

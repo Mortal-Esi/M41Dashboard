@@ -149,7 +149,7 @@ const isJiraExport = (rows) => rows.length > 0 && 'vendorid' in rows[0] && 'curr
  * Returns { file, modifiedAt, rows } on success, or { error } explaining
  * exactly what was (not) found, so the dashboard can show the real reason.
  */
-function readDailyJiraFile(dir) {
+function readDailyJiraFile(dir, options = {}) {
   let names;
   try { names = fs.readdirSync(dir); } catch (e) { return { error: `could not list ${dir}: ${e.message}` }; }
   const sheetsInDir = names
@@ -165,13 +165,18 @@ function readDailyJiraFile(dir) {
   const daily = sheetsInDir.filter((f) => /^daily/i.test(f.name));
   const others = sheetsInDir.filter((f) => !/^daily/i.test(f.name));
   const problems = [];
-  for (const f of [...daily, ...others]) {
+  if (options.strictLead && !daily.length) return { error: 'No Daily*.xlsx/.xls/.csv Jira export found beside update_dashboard.js.' };
+  const candidates = options.strictLead ? daily.slice(0,1) : [...daily, ...others];
+  for (const f of candidates) {
     let rows;
     try { rows = readRows(XLSX, f.file); } catch (e) {
       problems.push(`${f.name}: ${e.code === 'EBUSY' ? 'locked (close it in Excel)' : e.message}`);
       continue;
     }
     if (isJiraExport(rows)) {
+      if (options.strictLead && !['created','issuekey','m41mainproduct1title','m41mainproduct2title','m41mainproduct3title','m41mainproduct4title'].every(k => k in rows[0])) {
+        return { error: f.name + ': missing required Jira issue/date/product-title columns. Replace the newest Daily export with the full report.' };
+      }
       return { file: f.name, modifiedAt: new Date(f.mtime).toISOString(), rows };
     }
     if (/^daily/i.test(f.name)) problems.push(`${f.name}: no "Vendor ID" / "Current Status" columns on its first sheet`);

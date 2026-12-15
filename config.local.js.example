@@ -16,7 +16,7 @@ module.exports = {
   COVERAGE_SPREADSHEET_ID: 'PASTE_YOUR_COVERAGE_SPREADSHEET_ID_HERE',
   DELIVERY_SPREADSHEET_ID: 'PASTE_YOUR_DELIVERY_SPREADSHEET_ID_HERE',
   COVERAGE_HISTORY_SPREADSHEET_ID: 'PASTE_YOUR_COVERAGE_HISTORY_SPREADSHEET_ID_HERE',
-  LEADS_SPREADSHEET_ID: 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE',
+  // Lead Tracking reads Lead_Tracking_Inputs.xlsx and Daily*.xlsx locally; no Sheet ID needed.
   // Optional: first tab = Product IDs; blank disables this module safely.
   DEDICATED_SUPPLY_SPREADSHEET_ID: '',
   // Optional exact tab name holding Date × ProductID × VendorID sold/waste history.

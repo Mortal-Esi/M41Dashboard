@@ -24,7 +24,7 @@ const fs = require('fs');
 const path = require('path');
 const { google } = require('googleapis');
 const { buildCoverageHistory, readDailyJiraFile } = require('./history_modules');
-const { buildLeadTracking } = require('./lead_tracking');
+const { buildLeadTracking, readLeadInputs } = require('./lead_tracking');
 const { buildCpoSummary } = require('./cpo_summary');
 const { buildDedicatedSupply, mapDaily } = require('./dedicated_supply');
 const { loadHistory, syncHistory, dateOf, cols, parseStockSchedule, prepareDedicatedStock } = require('./dedicated_history_sync');
@@ -43,7 +43,6 @@ const SPREADSHEET_ID = process.env.SPREADSHEET_ID || LOCAL_CONFIG.SPREADSHEET_ID
 const COVERAGE_SPREADSHEET_ID = process.env.COVERAGE_SPREADSHEET_ID || LOCAL_CONFIG.COVERAGE_SPREADSHEET_ID || 'PASTE_YOUR_COVERAGE_SPREADSHEET_ID_HERE'; // Coverage_Radius sheet (CityCoverage/CoverageResult)
 const DELIVERY_SPREADSHEET_ID = process.env.DELIVERY_SPREADSHEET_ID || LOCAL_CONFIG.DELIVERY_SPREADSHEET_ID || 'PASTE_YOUR_DELIVERY_SPREADSHEET_ID_HERE'; // per-day tabs of vendor delivery-radius snapshots
 const COVERAGE_HISTORY_SPREADSHEET_ID = process.env.COVERAGE_HISTORY_SPREADSHEET_ID || LOCAL_CONFIG.COVERAGE_HISTORY_SPREADSHEET_ID || 'PASTE_YOUR_COVERAGE_HISTORY_SPREADSHEET_ID_HERE'; // per-day tabs of area coverage snapshots
-const LEADS_SPREADSHEET_ID = process.env.LEADS_SPREADSHEET_ID || LOCAL_CONFIG.LEADS_SPREADSHEET_ID || 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE'; // M41_Leads: Lead Pool (<Month>) tabs + Overview (Total Vendor Target)
 const DEDICATED_SUPPLY_SPREADSHEET_ID = process.env.DEDICATED_SUPPLY_SPREADSHEET_ID || LOCAL_CONFIG.DEDICATED_SUPPLY_SPREADSHEET_ID || '';
 const DEDICATED_SUPPLY_HISTORY_TAB = process.env.DEDICATED_SUPPLY_HISTORY_TAB || LOCAL_CONFIG.DEDICATED_SUPPLY_HISTORY_TAB || '';
 
@@ -570,25 +569,20 @@ async function main() {
 
   let leadsOutput = null;
   if (LEAD_TRACKING_ENABLED) {
-    console.log('Fetching Anchor/Super targets and lead pools + local Daily Jira file…');
+    console.log('Reading local Lead_Tracking_Inputs.xlsx and latest Daily Jira export…');
     try {
-      if (LEADS_SPREADSHEET_ID === 'PASTE_YOUR_LEADS_SPREADSHEET_ID_HERE') {
-        throw new Error('Set LEADS_SPREADSHEET_ID in config.local.js to the M41_Leads spreadsheet.');
+      const daily = readDailyJiraFile(__dirname, {strictLead:true});
+      if (!daily.rows) throw new Error(daily.error || 'Missing or invalid Daily Jira export.');
+      const inputs = readLeadInputs(__dirname);
+      leadsOutput = buildLeadTracking({...inputs,daily});
+      console.log('  Local planning input: ' + inputs.inputSource.file + ' (snapshot ' + (inputs.inputSource.snapshotDate || 'not specified') + ')');
+      console.log('  Daily Jira file: ' + daily.file + ' | latest Created: ' + (leadsOutput.jiraSource.latestCreated || 'unknown'));
+      for (const [pool,group] of Object.entries(leadsOutput.groups)) {
+        console.log('  ' + pool + ': ' + group.total.qc + ' QC+ packs; ' + group.total.covered + '/' + group.total.target + ' target covered; Target Now ' + group.total.nowCovered);
       }
-      const tabs = ['Target-Anchor', 'Target-Super', 'Lead Pool-Anchor', 'Lead Pool-Super'];
-      const [anchorTargets,superTargets,anchorPool,superPool] = await fetchSheetsAsObjects(sheets, LEADS_SPREADSHEET_ID, tabs);
-      if (!anchorTargets.length || !superTargets.length) throw new Error('Empty Anchor/Super target tab.');
-      const daily = readDailyJiraFile(__dirname);
-      leadsOutput = buildLeadTracking({anchorTargets,superTargets,anchorPool,superPool,daily});
-      if (daily.rows) {
-        console.log('  Daily Jira file: ' + daily.file);
-        for (const [pool,group] of Object.entries(leadsOutput.groups)) {
-          console.log('  ' + pool + ': ' + group.total.qc + ' QC+ packs; ' + group.total.covered + '/' + group.total.target + ' target covered');
-        }
-      } else console.warn('  Daily Jira file missing: ' + daily.error);
     } catch (err) {
       console.warn('  Lead Tracking unavailable: ' + err.message);
-      leadsOutput = {sourceSchema:'pack_area_v2',jiraError:err.message,jiraSource:null,groups:{}};
+      leadsOutput = {sourceSchema:'pack_area_v2',logicVersion:3,jiraError:err.message,jiraSource:null,groups:{}};
     }
   }
 

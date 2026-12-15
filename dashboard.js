@@ -2374,36 +2374,64 @@ function doneRateCell(done, total){
   </div>`;
 }
 
+let leadV3Sort = 'gap';
 function renderLeadTrackingV2(L){
-  if(!L.jiraSource) return '<div class="empty-state">Lead Tracking unavailable: '+escapeHtml(L.jiraError||'Daily Jira file not loaded')+'. Set LEADS_SPREADSHEET_ID, share the sheet with the service account and put the Daily Jira export beside update_dashboard.js, then refresh.</div>';
-  const pct=(n,d)=>d?(n/d*100).toFixed(1)+'%':'—';
-  const n=v=>fmt(v||0);
-  const cells=arr=>arr.map(x=>'<td>'+escapeHtml(x)+'</td>').join('');
-  const headers=arr=>'<thead><tr>'+arr.map(x=>'<th>'+escapeHtml(x)+'</th>').join('')+'</tr></thead>';
-  const hasNow=L.hasTargetNow===true;
-  const nowHeaders=['Target Now QC+','Target Now Valid Anchor','Target Now Covered','Target Now Achievement','Target Now Share of Covered'];
-  const nowValues=r=>[n(r.nowQc),n(r.nowEligible),n(r.nowCovered),pct(r.nowCovered,r.target),pct(r.nowCovered,r.covered)];
-  const baseHeaders=['City','Target','QC & Beyond','Valid Anchor','Target Covered','Achievement','Anchor Share','Area Capped','Review',...(hasNow?nowHeaders:[])];
-  const exportRows=[['Pool',...baseHeaders]];
-  let result='<div class="section-note">Source: '+escapeHtml(L.jiraSource.file)+' · '+escapeHtml(L.jiraSource.modifiedAt||'')+' · All lead-pool actions. QC_Reject is history only; no Created Date filter. Title-level deduplication.</div><button id="leadsExportBtn" class="btn">Export city summary</button>';
-  for(const pool of ['Anchor','Super']){
-    const g=L.groups[pool];if(!g)continue;
-    const t=g.total;
-    const values=(r,label)=>[label,n(r.target),n(r.qc),n(r.eligible),n(r.covered),pct(r.covered,r.target),pct(r.eligible,r.qc),n(r.capped),n(r.review),...(hasNow?nowValues(r):[])];
-    const stat=(label,value,sub)=>'<div class="stat-card"><div class="label">'+escapeHtml(label)+'</div><div class="value">'+escapeHtml(value)+'</div><div class="sub">'+escapeHtml(sub||'')+'</div></div>';
-    result+='<h2>'+pool+' Lead Pool</h2><div class="stats-grid">'+stat('Target',n(t.target),'Packs')+stat('QC & Beyond',n(t.qc),'All qualifying titles')+stat('Achievement',pct(t.covered,t.target),n(t.covered)+' covered')+stat('Anchor Share',pct(t.eligible,t.qc),n(t.eligible)+' eligible')+(hasNow?stat('Target Now Achievement',pct(t.nowCovered,t.target),n(t.nowCovered)+' covered')+stat('Target Now Share of Covered',pct(t.nowCovered,t.covered),n(t.nowQc)+' Target Now QC+ packs'):'')+'</div>';
-    if(pool==='Anchor')result+='<div class="section-note">Covered categories: Joojeh '+n(t.j)+' · Koobideh '+n(t.k)+' · Pizza '+n(t.p)+' · Other '+n(t.o)+'. Area/category quotas are capped; excess in one area does not offset another.</div>';
-    else result+='<div class="section-note">Super achievement counts all QC+ titles; area-capped coverage '+n(t.capped)+' ('+pct(t.capped,t.target)+'). Anchor Share is diagnostic only.</div>';
-    result+='<div class="table-wrap"><table>'+headers(baseHeaders)+'<tbody>'+g.cities.map(r=>'<tr>'+cells(values(r,r.city))+'</tr>').join('')+'<tr style="font-weight:bold">'+cells(values(t,'Total'))+'</tr></tbody></table></div>';
-    for(const r of [...g.cities,{...t,city:'Total'}])exportRows.push([pool,r.city,r.target,r.qc,r.eligible,r.covered,pct(r.covered,r.target),pct(r.eligible,r.qc),r.capped,r.review,...(hasNow?[r.nowQc,r.nowEligible,r.nowCovered,pct(r.nowCovered,r.target),pct(r.nowCovered,r.covered)]:[])]);
-    const areaHeaders=['Marketing Area','Area ID','Target','QC+','Valid Anchor','Covered','Achievement','Anchor Share',...(pool==='Anchor'?['Joojeh (covered/target)','Koobideh (covered/target)','Pizza (covered/target)','Other (covered/target)']:['Area Capped']),...(hasNow?nowHeaders:[])];
-    result+='<h3>Marketing Area Detail</h3>'+g.cities.map(c=>'<details style="margin:8px 0"><summary style="cursor:pointer">'+escapeHtml(c.city)+' — '+n(c.covered)+' / '+n(c.target)+'</summary><div class="table-wrap"><table>'+headers(areaHeaders)+'<tbody>'+g.areas.filter(a=>a.city===c.city).map(a=>'<tr>'+cells([a.area,a.areaId,n(a.target),n(a.qc),n(a.eligible),n(a.covered),pct(a.covered,a.target),pct(a.eligible,a.qc),...(pool==='Anchor'?[a.j+'/'+a.targets[0],a.k+'/'+a.targets[1],a.p+'/'+a.targets[2],a.o+'/'+a.targets[3]]:[n(a.capped)]),...(hasNow?nowValues(a):[])])+'</tr>').join('')+'</tbody></table></div></details>').join('');
+  if(!L.jiraSource) return '<div class="empty-state">Lead Tracking unavailable: '+escapeHtml(L.jiraError||'Daily Jira file not loaded')+'. Put Lead_Tracking_Inputs.xlsx and the newest Daily Jira export beside update_dashboard.js, then run refresh-dashboard.bat.</div>';
+  if(L.logicVersion!==3 || !L.inputSource) return '<div class="empty-state">Lead Tracking requires a fresh local-input refresh. The existing encrypted data predates the corrected calculation rules. Put Lead_Tracking_Inputs.xlsx and Daily beside update_dashboard.js, then run refresh-dashboard.bat.</div>';
+  const n=v=>fmt(v||0), esc=escapeHtml;
+  const pct=(a,b)=>b?(a/b*100).toFixed(1)+'%':'—';
+  const gap=r=>Math.max(0,r.target-r.covered);
+  const ratio=r=>r.target?r.covered/r.target:-1;
+  const progress=(r,plain=false)=>{
+    if(!r.target) return '<div class="lt-progress-na">No target · '+n(r.covered)+' covered</div>';
+    const full=Math.min(100,Math.max(0,r.covered/r.target*100));
+    const first=plain?0:Math.min(full,Math.max(0,r.nowCovered/r.target*100));
+    return '<div class="lt-progress" role="img" aria-label="'+esc(pct(r.covered,r.target)+' achievement; '+(plain?'':pct(r.nowCovered,r.target)+' Target Now'))+'"><span class="lt-now" style="width:'+first+'%"></span><span class="lt-other" style="width:'+(full-first)+'%"></span></div>';
+  };
+  const cell=v=>'<td>'+esc(v)+'</td>';
+  const heads=a=>'<thead><tr>'+a.map(v=>'<th>'+esc(v)+'</th>').join('')+'</tr></thead>';
+  const pools=['Anchor','Super'].filter(p=>L.groups[p]);
+  const all={target:0,covered:0,nowCovered:0,qc:0,eligible:0};
+  for(const pool of pools)for(const k of Object.keys(all))all[k]+=L.groups[pool].total[k]||0;
+  const card=(label,r)=>'<article class="lt-summary-card"><div class="lt-kpi-label">'+esc(label)+'</div><div class="lt-kpi-number">'+pct(r.covered,r.target)+'</div><div class="lt-sub">'+n(r.covered)+' / '+n(r.target)+' packs · '+n(gap(r))+' remaining'+(r.covered>r.target?' · '+n(r.covered-r.target)+' over target':'')+'</div>'+progress(r)+'<div class="lt-breakdown"><span><b>'+n(r.nowCovered)+'</b> Target Now</span><span><b>'+n(r.covered-r.nowCovered)+'</b> other leads</span></div><div class="lt-sub">Target Now: '+pct(r.nowCovered,r.target)+' of target · '+pct(r.nowCovered,r.covered)+' of coverage</div></article>';
+  const options=[['gap','Largest remaining target'],['achievement','Highest achievement'],['low','Lowest achievement'],['target','Largest target']];
+  const sortRows=rows=>[...rows].sort((a,b)=>{
+    if(leadV3Sort==='achievement')return ratio(b)-ratio(a)||b.target-a.target;
+    if(leadV3Sort==='low')return (a.target?ratio(a):Infinity)-(b.target?ratio(b):Infinity)||b.target-a.target;
+    if(leadV3Sort==='target')return b.target-a.target||gap(b)-gap(a);
+    return gap(b)-gap(a)||b.target-a.target;
+  });
+  const exportRows=[['Pool','City','Target','QC & Beyond','Valid Anchor','Target Covered','Achievement','Anchor Share','Area Capped','Review','Target Now QC+','Target Now Valid Anchor','Target Now Covered','Target Now Achievement','Target Now Share of Covered']];
+  let result='<section class="lead-tracking-v3"><div class="lt-top"><div><h2>Lead Tracking</h2><div class="lt-sub">Local planning snapshot: '+esc(L.inputSource.snapshotDate||'not specified')+' · '+esc(L.inputSource.file)+'</div><div class="lt-sub">Daily: '+esc(L.jiraSource.file)+' · Latest Created: '+esc((L.jiraSource.latestCreated||'unknown').slice(0,10))+' · File modified: '+esc(L.jiraSource.modifiedAt||'unknown')+'</div></div><button id="leadsExportBtn" class="btn">Export city summary</button></div>';
+  result+='<div class="lt-overview">'+card('Total progress',all)+pools.map(p=>card(p+' progress',L.groups[p].total)).join('')+'</div>';
+  result+='<div class="lt-legend"><span><i class="lt-now"></i>Target Now</span><span><i class="lt-other"></i>Other leads</span><span><i class="lt-remaining"></i>Remaining target</span></div>';
+  if(L.groups.Anchor){
+    const t=L.groups.Anchor.total;
+    result+='<h3>Anchor category progress</h3><div class="lt-category-grid">'+['Joojeh','Koobideh','Pizza','Other'].map((label,i)=>{
+      const target=t.targets[i],covered=t[['j','k','p','o'][i]],r={target,covered,nowCovered:0};
+      return '<div class="lt-category"><div class="lt-category-head"><b>'+label+'</b><strong>'+pct(covered,target)+'</strong></div><div class="lt-sub">'+n(covered)+' / '+n(target)+' · '+n(gap(r))+' remaining</div>'+progress(r,true)+'</div>';
+    }).join('')+'</div>';
   }
-  if(hasNow) result+='<div class="section-note">Target Now Achievement = coverage from Action = Target Now alone / full target. Target Now Share = that coverage / all lead-pool coverage. Anchor quotas are recalculated separately for each area; Super uses all QC+ packs.</div>';
-  else result+='<div class="section-note">Refresh the dashboard to load Target Now metrics.</div>';
+  result+='<div class="lt-section-head"><h3>City performance</h3><label>Sort by <select id="leadV3Sort">'+options.map(([value,label])=>'<option value="'+value+'"'+(leadV3Sort===value?' selected':'')+'>'+label+'</option>').join('')+'</select></label></div>';
+  for(const pool of pools){
+    const g=L.groups[pool],t=g.total,isA=pool==='Anchor';
+    result+='<h4>'+pool+' <span class="lt-sub">· '+n(t.qc)+' QC+ packs · '+(isA?n(t.eligible)+' Anchor eligible':pct(t.eligible,t.qc)+' Anchor share')+'</span></h4>';
+    const cols=['City','Target','QC+','Covered','Progress','Remaining','Target Now covered',isA?'Valid Anchor':'Anchor Share'];
+    const cityRow=r=>'<tr>'+cell(r.city)+cell(n(r.target))+cell(n(r.qc))+cell(n(r.covered))+'<td class="lt-progress-cell"><div class="lt-pct">'+pct(r.covered,r.target)+'</div>'+progress(r)+'</td>'+cell(n(gap(r)))+cell(n(r.nowCovered)+' ('+pct(r.nowCovered,r.target)+')')+cell(isA?n(r.eligible):pct(r.eligible,r.qc))+'</tr>';
+    const sorted=sortRows(g.cities);
+    result+='<div class="table-wrap lt-table"><table>'+heads(cols)+'<tbody>'+sorted.map(cityRow).join('')+cityRow({...t,city:'Total'})+'</tbody></table></div>';
+    for(const r of [...g.cities,{...t,city:'Total'}])exportRows.push([pool,r.city,r.target,r.qc,r.eligible,r.covered,pct(r.covered,r.target),pct(r.eligible,r.qc),r.capped,r.review,r.nowQc,r.nowEligible,r.nowCovered,pct(r.nowCovered,r.target),pct(r.nowCovered,r.covered)]);
+    result+='<details class="lt-areas"><summary>Marketing Area Detail — '+pool+'</summary>';
+    for(const c of sorted){
+      const areas=sortRows(g.areas.filter(a=>a.city===c.city));
+      const areaCols=['Marketing Area','Area ID','Target','QC+','Covered','Progress','Remaining','Target Now covered',...(isA?['Joojeh','Koobideh','Pizza','Other','Valid Anchor']:['Anchor Share','Area Capped'])];
+      result+='<details class="lt-city-detail"><summary>'+esc(c.city)+' · '+n(c.covered)+' / '+n(c.target)+' · '+pct(c.covered,c.target)+'</summary><div class="table-wrap lt-table"><table>'+heads(areaCols)+'<tbody>'+areas.map(a=>'<tr>'+cell(a.area)+cell(a.areaId)+cell(n(a.target))+cell(n(a.qc))+cell(n(a.covered))+'<td class="lt-progress-cell"><div class="lt-pct">'+pct(a.covered,a.target)+'</div>'+progress(a)+'</td>'+cell(n(gap(a)))+cell(n(a.nowCovered))+(isA?[a.j+'/'+a.targets[0],a.k+'/'+a.targets[1],a.p+'/'+a.targets[2],a.o+'/'+a.targets[3],n(a.eligible)].map(cell).join(''):[pct(a.eligible,a.qc),n(a.capped)].map(cell).join(''))+'</tr>').join('')+'</tbody></table></div></details>';
+    }
+    result+='</details>';
+  }
   leadsCityExport={month:'Pack Progress',rows:exportRows};
   const w=L.warnings||{};
-  result+='<div class="section-note">Data quality: '+escapeHtml(String(w.duplicateTitles||0))+' duplicate titles removed · '+escapeHtml(String(w.conflictingVendors||0))+' conflicting vendor memberships excluded · '+escapeHtml(String(w.missingTitle||0))+' qualifying issues without titles · '+escapeHtml(String(w.segmentWithoutTitle||0))+' fifth-product segment without title · '+escapeHtml(String(w.targetMismatch||0))+' category target mismatches. Ambiguous kebab titles excluded from Anchor; primary lead area used.</div>';
+  result+='<details class="lt-areas"><summary>Methodology &amp; data quality</summary><div class="lt-method">QC and beyond; no Created Date filter. QC_Reject is historical only. Newest qualifying issue per normalized vendor/title. Anchor: category and area caps; remaining valid Anchor titles fill Other. Loghmeh, negini and single-skewer kebab count as Koobideh; single-skewer Joojeh remains Joojeh. Super: all QC+ titles count, regardless of category or area quotas; Area Capped is diagnostic. Target Now coverage is recalculated independently. Progress bars stop at 100%; the numeric metric can exceed 100% for Super.<br><br>Duplicates removed: '+n(w.duplicateTitles)+' · Conflicting vendors: '+n(w.conflictingVendors)+' · Missing area: '+n(w.missingArea)+' · Issues without valid titles: '+n(w.missingTitle)+' · Fifth-product segment without title: '+n(w.segmentWithoutTitle)+' · Target mismatches: '+n(w.targetMismatch)+'</div></details></section>';
   return result;
 }
 
@@ -2550,6 +2578,8 @@ function attachCoverageHistoryLeadsHandlers(){
   document.querySelectorAll('[data-leadstatus]').forEach(el => {
     el.addEventListener('click', () => { leadsStatusFilter = el.dataset.leadstatus; render(); });
   });
+  const leadSort = document.getElementById('leadV3Sort');
+  if(leadSort) leadSort.addEventListener('change', () => { leadV3Sort=leadSort.value; render(); });
   const exportBtn = document.getElementById('leadsExportBtn');
   if(exportBtn) exportBtn.addEventListener('click', () => {
     if(!leadsCityExport) return;
