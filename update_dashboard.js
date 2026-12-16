@@ -1542,6 +1542,14 @@ async function main() {
   const { encryptDashboardData } = require('./encrypt');
   encryptDashboardData();
 
+  // Keep the dated impression snapshot locally, outside the Git repository.
+  // Archiving must not prevent the dashboard from publishing; log failures explicitly.
+  try {
+    require('./impression_history').archiveSnapshot(output);
+  } catch (err) {
+    console.warn('WARNING: local Impression archive failed:', err.message);
+  }
+
   console.log('\nOpen dashboard.html in your browser to view the updated dashboard.');
 }
 
